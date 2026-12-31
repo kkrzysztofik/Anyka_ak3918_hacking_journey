@@ -7,6 +7,7 @@
 use thiserror::Error;
 
 pub mod rc;
+pub mod registers;
 
 pub const NAL_SPS: u8 = 7;
 pub const NAL_PPS: u8 = 8;
