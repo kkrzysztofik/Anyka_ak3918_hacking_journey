@@ -375,13 +375,12 @@ impl Registers {
 
     /// Read the five per-frame result fields into the rate controller's input.
     pub fn read_result(&self) -> RcResult {
-        RcResult {
-            bits: self.get(H8290_STREAM_BUFFER_LIMIT_64BIT_ADDRESSES_OUTPUT_STREAM_SIZE_B),
-            qp_sum_div2: self.get(H8290_QP_SUM_DIV2_OUTPUT),
-            mb_count: self.get(H8290_MB_COUNT_OUTPUT),
-            rlc_div4: self.get(H8290_RLC_CODEWORD_COUNT_DIV4_OUTPUT),
-            mad_under: self.get(H8290_MACROBLOCK_COUNT_WITH_MAD_VALUE_UNDER_THRESHOLD_OUTPUT),
-        }
+        decode_result_words(
+            self.reg[H8290_STREAM_BUFFER_LIMIT_64BIT_ADDRESSES_OUTPUT_STREAM_SIZE_B.reg()],
+            self.reg[H8290_QP_SUM_DIV2_OUTPUT.reg()],
+            self.reg[H8290_RLC_CODEWORD_COUNT_DIV4_OUTPUT.reg()],
+            self.reg[H8290_MB_COUNT_OUTPUT.reg()],
+        )
     }
 
     /// Write swreg1..0x3e with the enable bit clear, then write swreg14 with
@@ -396,6 +395,23 @@ impl Registers {
             write((reg as u32) * 4, value);
         }
         write((ENABLE_REG as u32) * 4, self.reg[ENABLE_REG] | 1);
+    }
+}
+
+/// Decode the five result fields from their raw register words. The MMIO
+/// backend reads swreg24, 25, 37 and 38 directly and passes them here.
+pub fn decode_result_words(
+    stream_limit: u32,
+    qp_sum: u32,
+    rlc_output: u32,
+    mb_count: u32,
+) -> RcResult {
+    RcResult {
+        bits: H8290_STREAM_BUFFER_LIMIT_64BIT_ADDRESSES_OUTPUT_STREAM_SIZE_B.extract(stream_limit),
+        qp_sum_div2: H8290_QP_SUM_DIV2_OUTPUT.extract(qp_sum),
+        rlc_div4: H8290_RLC_CODEWORD_COUNT_DIV4_OUTPUT.extract(rlc_output),
+        mb_count: H8290_MB_COUNT_OUTPUT.extract(mb_count),
+        mad_under: H8290_MACROBLOCK_COUNT_WITH_MAD_VALUE_UNDER_THRESHOLD_OUTPUT.extract(mb_count),
     }
 }
 

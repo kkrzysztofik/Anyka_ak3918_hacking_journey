@@ -6,4 +6,5 @@ license = "GPL-3.0-or-later"
 description = "Rust interface to the Anyka AK3918 SDK and Hantro 8290 H.264 encoder"
 
 [dependencies]
+libc = "0.2"
 thiserror = "2.0"
