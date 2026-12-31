@@ -129,6 +129,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyka-sdk"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "argon2"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,5 @@
+//! Safe Rust interfaces to the Anyka AK3918 hardware.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+pub mod h264;
