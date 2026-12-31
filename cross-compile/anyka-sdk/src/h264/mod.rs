@@ -6,6 +6,8 @@
 
 use thiserror::Error;
 
+pub mod gop;
+pub mod job;
 pub mod rc;
 pub mod registers;
 
