@@ -1,7 +1,7 @@
 # Anyka SDK Rust replacement — design
 
 Date: 2026-12-31
-Status: proposal, pending approval; H.264 path revised after public Hantro 8290 code was identified
+Status: accepted; H.264 backend implemented in `anyka-sdk`, hardware validation and daemon integration in progress
 Reference: `docs/reference/anyka-sdk-inventory.md`
 Deep dive: `docs/reference/anyka-codec-deep-dive.md`
 
@@ -66,16 +66,17 @@ Use generic Rust or other software codecs and leave the HX280 unused. This is
 not realistic for 720p H.264 on the single ARMv5TE core. It remains only as a
 possible AAC option, to be benchmarked separately.
 
-### D. Reuse the public Hantro 8290 H.264 stack (preferred)
+### D. Reuse the public Hantro 8290 H.264 stack (chosen)
 
 The AK3918EV200 uses Hantro/On2 8290 (ASIC ID `0x82900760`). OpenIPC has both a
 GPL-2.0-or-later V4L2 driver (`ak-venc`) and an MIT user-space library
 (`libxmvenc`) for this core. The hardware writes slice NALs; the CPU only writes
-SPS/PPS, applies rate control and programs the register sequence. Porting the
-MIT user-space logic into `anyka-sdk` and adapting it to UIO/ION/VI is much
-smaller than the vendor-codec port and removes `libakstreamenc`. Both licenses
-are compatible with this GPLv3 repository. The alternative is to backport/use
-OpenIPC's `ak-venc` kernel driver.
+SPS/PPS, applies rate control and programs the register sequence. We port the
+H.264, rate-control and register logic from the GPL `ak-venc` driver into
+`anyka-sdk`: it targets the exact Anyka EV200/EV300 hardware, is modular, and
+its license fits this GPLv3 repository. `libxmvenc` remains a code reference.
+The userspace integration replaces the driver's V4L2 plumbing with UIO/ION and
+removes `libakstreamenc`.
 
 Using a separate daemon is kept for this work because it preserves the existing
 crash-only supervision model and lets the C and Rust daemons be A/B compared.
@@ -150,13 +151,12 @@ blocking join.
 
 ### Codec integration
 
-H.264 is ported from the public Hantro 8290 stack, preferably the H.264-only
-logic in MIT `libxmvenc`: it programs the core from UIO and ION memory, consumes
-Anyka VI frames, writes SPS/PPS and applies rate control on the CPU while the
-core writes slice NALs. `libakstreamenc` stays behind the FFI wrapper documented
-in the deep dive only as a fallback until this port is validated. If the kernel
-route is chosen instead, the GPL-2.0-or-later `ak-venc` driver replaces the
-user-space port.
+H.264 is ported from the GPL-2.0-or-later OpenIPC `ak-venc` H.264 path into
+`anyka-sdk`. It maps `0x20020000` from `/dev/uio0`, allocates DMA from one ION
+PMEM pool, polls the encoder status, writes SPS/PPS and applies rate control on
+the CPU while the core writes slice NALs. `libxmvenc` is a code reference only.
+`libakstreamenc` stays behind the FFI wrapper documented in the deep dive only
+as a fallback until the public port is validated on the bench camera.
 
 `codec::audiocodec` wraps only the AAC encoder path of `libakaudiocodec.so`
 V1.16.00 (`_SD_Encode_*`). No decoder or filter symbols are linked from Rust.
@@ -229,13 +229,12 @@ accounting cannot disagree.
 - Keep `unsafe` out of the safe API and document every unsafe block with its
   invariant.
 
-## Decisions still open for approval
+## Decisions
 
-1. Adopt the public Hantro 8290 stack for H.264 (preferred: port MIT
-   `libxmvenc` logic to Rust; alternative: backport the GPL `ak-venc` kernel
-   driver) with `libakstreamenc` FFI as fallback.
+1. Adopt the public Hantro 8290 stack for H.264 by porting the GPL
+   `ak-venc` H.264/rate-control/register code to Rust and driving it through
+   UIO/ION. `libxmvenc` is a reference; `libakstreamenc` FFI is the fallback.
 2. Keep the AAC encoder behind `libakaudiocodec` FFI for this project, with a
    later AAC-only replacement spike (`rusty_aac` or similar).
 3. Keep `vendor-daemon` as a separate process and preserve its IPC ABI through
    the port, rather than folding it into `onvif-rust` now.
-

@@ -33,8 +33,8 @@ deviations into the design's Implementation outcome section.
   their location in the reference doc if they are too large for git.
 - Confirm the SoC is AK3918EV200 and the encoder reads ASIC ID `0x82900760`.
   Record the exact commit/branch and license of the chosen public Hantro 8290
-  stack (`libxmvenc` MIT and/or OpenIPC `ak-venc` GPL-2.0-or-later) and compare
-  its register/header behaviour with the vendor library.
+  stack (OpenIPC `ak-venc` GPL-2.0-or-later, with `libxmvenc` MIT as a
+  reference) and compare its register/header behaviour with the vendor library.
 - Recheck the mapped V1.10.07 callback table and derive the public struct
   offsets against the UVC `video_stream_lib.h` and the shipped binary as the
   FFI fallback. Do the same for the `_SD_Encode_*` ABI against the shipped
@@ -108,11 +108,13 @@ daemon still uses the native libraries.
 
 ## Phase 3 — H.264 backend via the public Hantro 8290 stack
 
-**Decision gate**
+**Decision gate (settled)**
 
-- Choose the reuse vehicle: port the MIT `libxmvenc` H.264 logic into Rust
-  (preferred for this user-space daemon), or backport/use OpenIPC's GPL
-  `ak-venc` kernel driver. Keep the FFI wrapper below as the fallback only.
+- Chosen: port the H.264-only logic from OpenIPC's GPL-2.0-or-later `ak-venc`
+  driver into Rust: SPS/PPS and Annex B writer, fixed-point rate control,
+  Hantro 8290 field/register table and register sequence, and GOP/session
+  state. `libxmvenc` is a reference only. Keep the FFI wrapper below as the
+  fallback until hardware validation passes.
 
 **Work**
 
@@ -275,4 +277,3 @@ For any Rust change:
 - ARM release build with the vendored toolchain.
 - Hardware smoke only after the C daemon is stopped; record the exact camera and
   library versions in the result.
-

@@ -166,18 +166,28 @@ material around them. The inspected OpenIPC driver TODO still flags some
 H.264/rate-control stages as awaiting hardware validation on that revision, so
 treat this as a validated-spike path, not as already-proven production code.
 
-The work left to use either stack on our cameras is concrete:
+**Chosen path.** We port the GPL-2.0-or-later `ak-venc` H.264/rate-control/
+register code into `anyka-sdk` rather than reusing XM's userspace plumbing. The
+Anyka source is exact for this SoC, modular, and its license is compatible with
+this GPLv3 repository; `libxmvenc` remains a reference. The ported stack in
+`anyka-sdk` now contains:
 
-- map the `0x20020000` register window through `/dev/uio0` (or `/dev/mem`),
-  replace the `/dev/h264` wait with status polling/UIO IRQ, and replace
-  `/dev/mmz` with `/dev/ion` pmem; use the Anyka VI frame producer;
-- verify the core ID is `0x82900760`, then validate main/sub concurrency,
-  GOP/IDR/rate-control modes and encoded output against the vendor library;
-- choose the licensing path: the OpenIPC kernel driver is GPL-2.0-or-later,
-  compatible with this GPLv3 project; `libxmvenc` is MIT/Apache-2.0.
+- the SPS/PPS and Annex B writer (`h264`), the fixed-point rate controller
+  (`h264::rc`), the Hantro field table, H.264 config, frame stores and register
+  sequence (`h264::registers`), and GOP plus per-picture session state
+  (`h264::gop`, `h264::job`);
+- Anyka userspace hardware plumbing: `/dev/uio0` mapping of `0x20020000`,
+  system-register clock/reset writes through the vendor UIO ioctl, an ION PMEM
+  pool suballocator (physical base `0x80000000`), and status polling/result
+  readback (`sys`, `venc::hantro`);
+- a `venc_probe` example that encodes synthetic 1280x720 YUV with the real
+  hardware backend and writes Annex B.
 
-This is now the preferred implementation route; `libakstreamenc` FFI remains
-the safe fallback while the public stack is integrated and benchmarked.
+The remaining work is validation and integration: run `venc_probe` on the bench
+camera and decode its output, verify core ID/GOP/rate-control behavior against
+the vendor library, feed Anyka VI frames instead of synthetic YUV, validate
+main/sub concurrency, and replace the daemon's `libakstreamenc` calls. The
+`libakstreamenc` FFI wrapper remains the fallback until those checks pass.
 
 ## `libakaudiocodec` — the large, separable audio pack
 
@@ -365,4 +375,3 @@ its `R_ARM_ABS32`/`R_ARM_RELATIVE` relocations, not from the older header.
   assume bit-identical compressed frames.
 - If the AAC replacement spike is taken: CPU/memory and audio quality at the
   daemon's mono low-bitrate settings on an actual ARMv5TE camera.
-
