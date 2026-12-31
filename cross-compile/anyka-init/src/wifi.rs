@@ -328,8 +328,7 @@ pub const KILL_WPA_SHIM: &str = "/mnt/anyka_hack/kill-wpa.sh";
 /// and the second instance exits 255 forever — the 192.168.2.198 outage of
 /// 2026-09-20.
 pub fn wire_kill_shim(svc: &mut crate::config::ServiceCfg) {
-    svc.exec = "/bin/sh".into();
-    svc.args.insert(0, KILL_WPA_SHIM.into());
+    svc.exec = KILL_WPA_SHIM.into();
 }
 pub const DRIVER_PROBE_ORDER: [&str; 2] = ["nl80211", "wext"];
 

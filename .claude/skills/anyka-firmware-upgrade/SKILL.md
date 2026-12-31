@@ -161,7 +161,7 @@ scripts/debugging/cam_exec.py --host <ip> 'cat /mnt/anyka_hack/active'
 scripts/debugging/cam_exec.py --host <ip> 'ls -la /mnt/anyka_hack/slots /mnt/anyka_hack/state /mnt/anyka_hack/spool'
 ```
 
-**Both slots unusable:** `config.sh` falls back, then the existing 240 s deadman restores the vendor boot path — SD card / site visit.
+**Both slots unusable:** `config.sh` falls back, then the 240 s deadman boots the vendor path for 30 min and retries ours, repeating. To stay on the vendor path, copy `config.sh.gerge.bak` over `/mnt/Factory/config.sh`.
 
 ## Do not
 

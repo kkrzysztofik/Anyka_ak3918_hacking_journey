@@ -8,6 +8,7 @@ slots/{a,b}/
   manifest.sha256          # sha256sum -c format
   manifest.meta            # version=, requires_config_schema=
   anyka-init.bin
+  kill-wpa.sh              # exec target of the supervised wpa_supplicant
   vendor-daemon/
   onvif/{onvif-rust.bin, www/, config.template.toml}
 anyka.toml                 # device-local — never in bundle
@@ -35,7 +36,7 @@ spool/
 | Schema mismatch | `requires_config_schema` vs `anyka.toml` | Both slots intact |
 | New build crashloops / port missing | trial | Revert to previous slot |
 | New `anyka-init` will not exec | `config.sh` other-slot fallback | Previous slot |
-| Both slots dead | `config.sh` deadman | Vendor boot path |
+| Both slots dead, or no wifi 240 s after boot | `config.sh` deadman | Vendor boot path for 30 min, then retries ours |
 
 ## HTTP status cheat sheet (`PUT /api/update`)
 
@@ -51,7 +52,7 @@ spool/
 
 Produced by `scripts/package_bundle.sh` from `SD_card_contents/anyka_hack/`:
 
-- `anyka-init.bin`, `vendor-daemon/`, `onvif/onvif-rust.bin`, `onvif/www/`, `onvif/config.template.toml`
+- `anyka-init.bin`, `kill-wpa.sh`, `vendor-daemon/`, `onvif/onvif-rust.bin`, `onvif/www/`, `onvif/config.template.toml`
 - `manifest.sha256`, `manifest.meta` (`version` from `onvif/.build-version`, `requires_config_schema`)
 
 `onvif/.build-version` is written by the onvif-rust build and is the normal

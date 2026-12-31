@@ -624,8 +624,7 @@ channel = 6
         );
         // The service re-clears squatters at its own start, closing the gap
         // between this killall and the supervisor's spawn.
-        assert_eq!(svc.exec, "/bin/sh");
-        assert_eq!(svc.args[0], "/mnt/anyka_hack/kill-wpa.sh");
+        assert_eq!(svc.exec, crate::wifi::KILL_WPA_SHIM);
     }
 
     /// Older on-device `anyka.toml` files write the combined `-Dnl80211`
@@ -642,15 +641,14 @@ channel = 6
 
         let svc = &cfg.services["wpa_supplicant"];
         assert!(svc.enabled);
-        assert_eq!(svc.exec, "/bin/sh");
-        assert_eq!(svc.args[0], "/mnt/anyka_hack/kill-wpa.sh");
+        assert_eq!(svc.exec, crate::wifi::KILL_WPA_SHIM);
         assert!(
             svc.args.contains(&"-Dwext".to_string()),
             "the combined flag must be patched in place, got {:?}",
             svc.args
         );
-        // 5 fixture args + the shim: the combined flag was patched, not split.
-        assert_eq!(svc.args.len(), 6, "the argv shape must not change");
+        // The combined flag was patched, not split.
+        assert_eq!(svc.args.len(), 5, "the argv shape must not change");
     }
 
     /// Without a service to take over, `killall` drops the one working link on
@@ -701,8 +699,7 @@ channel = 6
         );
         // The service re-clears at its own start: the respawn loop refills a
         // killed wpa within a second, and this killall runs seconds earlier.
-        assert_eq!(svc.exec, "/bin/sh");
-        assert_eq!(svc.args[0], "/mnt/anyka_hack/kill-wpa.sh");
+        assert_eq!(svc.exec, crate::wifi::KILL_WPA_SHIM);
     }
 
     /// A disabled service is never started by `build_enabled_services`, so
