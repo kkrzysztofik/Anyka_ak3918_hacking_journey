@@ -183,6 +183,13 @@ this GPLv3 repository; `libxmvenc` remains a reference. The ported stack in
 - a `venc_probe` example that encodes synthetic 1280x720 YUV with the real
   hardware backend and writes Annex B.
 
+The EV200 UIO driver (`drivers/uio/uio_video_codec.c` in the public EV200
+kernel source) requests the IRQ on open but leaves it disabled until
+`AKUIO_WAIT_IRQ`; its handler only wakes the waiter and does not clear the
+Hantro status register. The Rust backend therefore polls swreg1 bit 0 and
+clears it by writing the status word with bit 0 dropped, without depending on
+the UIO IRQ path.
+
 The remaining work is validation and integration: run `venc_probe` on the bench
 camera and decode its output, verify core ID/GOP/rate-control behavior against
 the vendor library, feed Anyka VI frames instead of synthetic YUV, validate
