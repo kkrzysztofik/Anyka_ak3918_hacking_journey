@@ -1,7 +1,7 @@
 # Anyka SDK Rust replacement — design
 
 Date: 2026-12-31
-Status: accepted; H.264 validated on hardware, AAC pure-Rust prototype too slow, public fixed-point vo-aacenc benchmarked and recommended, daemon integration in progress
+Status: accepted; H.264 validated on hardware, AAC fixed-point vo-aacenc integrated in anyka-sdk, quality validation pending, daemon integration in progress
 Reference: `docs/reference/anyka-sdk-inventory.md`
 Deep dive: `docs/reference/anyka-codec-deep-dive.md`
 
@@ -14,18 +14,21 @@ the daemon loses the C wrapper stack, its `--allow-shlib-undefined` link hacks,
 and its two IPC stubs.
 
 H.264 is a Rust port of the public Hantro 8290 stack, not an FFI dependency on
-`libakstreamenc`; its bench-camera probe passed on 2027-01-01. AAC-LC has a
-pure-Rust implementation using `rusty_aac` 2.3.1 (Apache-2.0), but the ARMv5TE
-measurement shows it is only near real-time at 8 kHz mono and too slow at
-16 kHz and above, so `libakaudiocodec` FFI remains the AAC path for now.
-Everything else in the daemon's reachable vendor set is still to be ported.
+`libakstreamenc`; its bench-camera probe passed on 2027-01-01. AAC-LC now uses
+vendored fixed-point `vo-aacenc` (Apache-2.0, VisualOn/Stagefright) behind
+`anyka_sdk::audio::aac`; the integrated camera probe measured 248/200/280 ms of
+encoder time for 8 s of 8 kHz mono, 4 s of 16 kHz mono and 1 s of 48 kHz stereo.
+The earlier pure-Rust `rusty_aac` prototype was too slow on the ARMv5TE CPU.
+`libakaudiocodec` FFI remains the fallback until output quality at the low mono
+bitrates is compared with the vendor stream. Everything else in the daemon's
+reachable vendor set is still to be ported.
 
 ## Success
 
 - The C daemon can be replaced on the bench camera without changing the ONVIF
   process, sockets, shared-memory ring, or output streams.
 - The Rust daemon links no `libplat_*`, no `libmpi_*`, no `libakstreamenc`, and
-  no `libakaudiocodec` when the pure-Rust codecs are used.
+  no `libakaudiocodec` when the vendored fixed-point AAC backend is used.
 - Main/sub video and AAC audio survive start/stop cycles and a 24-hour run at
   least as well as the C daemon.
 - `libakv_encode`, `libplat_drv`, `libplat_venc_cb`, `libplat_ipcsrv`, the
@@ -37,7 +40,8 @@ Everything else in the daemon's reachable vendor set is still to be ported.
 - Porting every exported SDK function. Only the reachable daemon surface and the
   transitive helpers it needs are in scope.
 - Writing a new H.264 or AAC encoder from scratch. H.264 reuses the public
-  Hantro 8290 implementation; AAC-LC reuses `rusty_aac`.
+  Hantro 8290 implementation; AAC-LC reuses the public fixed-point `vo-aacenc`
+  sources.
 - Changing ONVIF services, PTZ, Wi-Fi, anyka-init, or WebUI behaviour.
 - Changing the daemon-to-onvif-rust protocol or ring-buffer layout in this
   project.
@@ -61,11 +65,13 @@ wrappers. This removes the large, fragile C surface and the dead links. It was
 the initial recommendation, but the public Hantro 8290 stack makes H.264 FFI
 unnecessary; it remains the fallback if the reuse path does not validate.
 
-### C. Pure-software H.264/AAC codecs
+### C. Software codecs
 
 Use generic Rust or other software codecs and leave the HX280 unused. This is
-not realistic for 720p H.264 on the single ARMv5TE core. It remains only as a
-possible AAC option, to be benchmarked separately.
+not realistic for 720p H.264 on the single ARMv5TE core. AAC-LC is the one
+software-only component: the earlier pure-Rust `rusty_aac` path was too slow on
+ARMv5TE, so the chosen implementation is the public fixed-point `vo-aacenc`
+(Apache-2.0) behind the existing Rust API.
 
 ### D. Reuse the public Hantro 8290 H.264 stack (chosen)
 
@@ -89,7 +95,7 @@ Folding the daemon into `onvif-rust` can be considered after the SDK is stable.
 
 - `cross-compile/anyka-sdk/` — new library crate. It owns Linux interfaces,
   hardware session state, frame ownership, the Hantro 8290 H.264 backend, and
-  the pure-Rust AAC-LC encoder. It knows nothing about ONVIF or the daemon
+  the vendored fixed-point AAC-LC encoder. It knows nothing about ONVIF or the daemon
   protocol.
 - `cross-compile/vendor-daemon-rs/` — new binary crate, introduced at cutover.
   It owns the control socket, frame sockets, shared-memory ring, and the daemon
@@ -109,13 +115,13 @@ src/
   vpss/             ISP wrappers, OSD user params, masks where needed
   venc/             capture/encode service, Hantro 8290 H.264, stream queue
   osd/              glyph/font rasterisation and OSD regions
-  audio/            AI/AO PCM paths and the pure-Rust AAC-LC encoder
+  audio/            AI/AO PCM paths and the vendored fixed-point AAC-LC encoder
   codec/            FFI fallback seams only
 ```
 
-`sys` and `codec` are the only modules allowed to contain `unsafe`; low-level
-register access stays behind them. Everything above them exposes safe Rust
-types.
+`sys` and the C-ABI shims (currently in `audio::aac`) are the only modules
+allowed to contain `unsafe`; low-level register access and C calls stay behind
+them. Everything above them exposes safe Rust types.
 
 ### Session and ownership model
 
@@ -160,14 +166,20 @@ the CPU while the core writes slice NALs. `libxmvenc` is a code reference only.
 `libakstreamenc` stays behind the FFI wrapper documented in the deep dive only
 as a fallback until the public port is validated on the bench camera.
 
-AAC-LC is implemented in `audio::aac` on `rusty_aac` 2.3.1 (Apache-2.0, scalar,
-no C/FFI). It takes interleaved 16-bit PCM, applies the vendor default bitrate
-table, and emits raw AAC access units or 7-byte-header ADTS frames. Encoding is
-streaming with the crate's two-frame lookahead; tests validate frame cadence,
-raw/ADTS output and decoding at 8 kHz mono and 48 kHz stereo. A
-`libakaudiocodec` FFI fallback is kept only until ARMv5TE real-time performance
-and low-bitrate quality are validated; no decoder or filter symbols are linked
-from Rust.
+AAC-LC is implemented in `audio::aac` on vendored fixed-point `vo-aacenc`
+(Apache-2.0, portable C; commit `a277487e051e92e99a532294eed3c673f4d879f2`).
+`build.rs` compiles the C sources through `cc` and a small C shim owns the
+vo-aacenc memory operator and exposes single-frame encoding. It takes
+interleaved 16-bit PCM, applies the vendor default bitrate table, and emits raw
+AAC access units or 7-byte-header ADTS frames. Encoding is synchronous: each
+complete 1024-sample block emits one frame, partial blocks carry across
+`push_pcm` calls, and `finish` zero-pads a trailing partial block into one
+final frame. Host tests cover cadence, carry, padding, raw/ADTS parity, all nine
+sample rates, and decoding at 8 kHz mono and 48 kHz stereo. On the camera,
+encoder time was 248 ms for 8 s of 8 kHz mono, 200 ms for 4 s of 16 kHz mono,
+and 280 ms for 1 s of 48 kHz stereo; all outputs decode as AAC-LC. A
+`libakaudiocodec` FFI fallback is kept until low-bitrate quality is compared
+with the vendor stream; no decoder or filter symbols are linked from Rust.
 
 ### Error handling, logging, and protocol
 
@@ -224,8 +236,9 @@ accounting cannot disagree.
 
 - Target remains `armv5te-unknown-linux-uclibceabi`; 64-bit atomics are not
   available. Use the vendored toolchain and the existing workspace settings.
-- No new heavyweight dependency: `libc` plus the workspace's existing error/log
-  crates are enough for the SDK.
+- No new heavyweight runtime dependency: `libc` and `thiserror` remain the
+  crate's runtime dependencies. `cc` is a build-dependency used to compile the
+  vendored `vo-aacenc` C sources; `rusty_aac` is test-only.
 - Do not use the reference source's version as truth. Where source and binary
   differ, the shipped binary defines the behaviour.
 - Keep `unsafe` out of the safe API and document every unsafe block with its
@@ -236,11 +249,12 @@ accounting cannot disagree.
 1. Adopt the public Hantro 8290 stack for H.264 by porting the GPL
    `ak-venc` H.264/rate-control/register code to Rust and driving it through
    UIO/ION. `libxmvenc` is a reference; `libakstreamenc` FFI is the fallback.
-2. Keep `libakaudiocodec` FFI as the AAC path until the public fixed-point
-   `vo-aacenc` (Apache-2.0, VisualOn/Stagefright) is integrated and quality
-   validated. The pure-Rust `rusty_aac` 2.3.1 prototype measured 7.86 s wall
-   for 8 s of 8 kHz mono, 7.52 s for 4 s of 16 kHz mono, and 8.72 s for 1 s of
-   48 kHz stereo on ARMv5TE; the `vo-aacenc` fixed-point C build measured
-   0.20-0.30 s for the same clips and is the recommended replacement.
+2. Replace the AAC-LC inner encoder with vendored fixed-point `vo-aacenc`
+   (Apache-2.0, VisualOn/Stagefright) behind the existing `audio::aac` API,
+   and keep `libakaudiocodec` FFI as the fallback until low-bitrate output is
+   compared with the vendor stream. The pure-Rust `rusty_aac` 2.3.1 prototype
+   was too slow on ARMv5TE (7.86 s/7.52 s/8.72 s total wall for the 8, 16 and
+   48 kHz probes); the integrated fixed-point encoder measured 248/200/280 ms
+   of encoder time for the same clips on the camera.
 3. Keep `vendor-daemon` as a separate process and preserve its IPC ABI through
    the port, rather than folding it into `onvif-rust` now.

@@ -11,7 +11,23 @@ SPDX-License-Identifier: GPL-2.0-or-later
 The H.264 register field descriptions were generated from the vendor
 `libakstreamenc` register map by the same project.
 
-The AAC-LC encoder uses the `rusty_aac` crate, version 2.3.1:
+The AAC-LC encoder vendors the fixed-point `vo-aacenc` library
+(VisualOn/Stagefright), commit `a277487e051e92e99a532294eed3c673f4d879f2`:
+
+  https://github.com/mstorsjo/vo-aacenc
+
+Copyright 2003-2010 VisualOn, Inc.
+SPDX-License-Identifier: Apache-2.0
+
+The sources are in `third_party/vo-aacenc/` together with the upstream
+`COPYING`, `NOTICE`, and `aacenc/patent_disclaimer.txt`. Only the portable
+fixed-point C sources are compiled; the optional ARMv5E assembly is not
+vendored. The upstream patent disclaimer notes that AAC implementations may
+require patent licenses from the relevant patent holders; this notice grants
+no patent rights.
+
+The `rusty_aac` crate, version 2.3.1, is a test-only dependency used to decode
+and inspect encoded frames:
 
   https://crates.io/crates/rusty_aac
   https://github.com/Remade-With-Rust/remade_ffmpeg_rs

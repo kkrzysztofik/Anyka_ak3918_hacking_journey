@@ -7,5 +7,10 @@ description = "Rust interface to the Anyka AK3918 SDK and Hantro 8290 H.264 enco
 
 [dependencies]
 libc = "0.2"
-rusty_aac = { version = "=2.3.1", default-features = false }
 thiserror = "2.0"
+
+[dev-dependencies]
+rusty_aac = { version = "=2.3.1", default-features = false }
+
+[build-dependencies]
+cc = "1"

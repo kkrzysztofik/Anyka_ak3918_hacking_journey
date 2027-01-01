@@ -2,7 +2,7 @@
 
 Date: 2026-12-31
 Design: `docs/plans/2026-12-31-anyka-sdk-rust-design.md`
-Status: proposed; no implementation started
+Status: in progress; H.264 and fixed-point AAC backends implemented in `anyka-sdk`, daemon/cutover phases pending
 
 This is a working plan. Retire it in the commit that ships the port, moving
 deviations into the design's Implementation outcome section.
@@ -181,14 +181,14 @@ needs `libmpi_osd` or the `libplat_ipcsrv` registration.
 - Port the used `/dev/akpcm_cdev1` (AI) and `/dev/akpcm_cdev0` (AO) ioctl
   paths: open, format, gain/volume, source, speaker, start/stop, buffer reset,
   frame send/read, and play-status.
-- Keep the AAC-LC encoder in `anyka-sdk::audio::aac` on `rusty_aac` 2.3.1
-  (streaming, 16-bit interleaved PCM, raw AAC access units or 7-byte ADTS
-  frames, vendor default bitrates). The 2027-01-01 camera measurement (7.86 s
-  for 8 s of 8 kHz mono, 7.52 s for 4 s of 16 kHz mono, 8.72 s for 1 s of
-  48 kHz stereo) keeps `libakaudiocodec` FFI as the AAC path for now. Replace
-  the inner encoder with public fixed-point `vo-aacenc` (Apache-2.0), which
-  measured 0.20-0.30 s for the same clips in a camera benchmark, then validate
-  quality against the vendor stream.
+- Keep the AAC-LC encoder in `anyka-sdk::audio::aac` on vendored fixed-point
+  `vo-aacenc` (Apache-2.0, portable C compiled through `build.rs`): 16-bit
+  interleaved PCM, raw AAC access units or 7-byte ADTS frames, vendor default
+  bitrates, synchronous 1024-sample frames with partial-block carry and
+  zero-padded finish. On the 2027-01-01 camera run, encoder time was 248 ms for
+  8 s of 8 kHz mono, 200 ms for 4 s of 16 kHz mono and 280 ms for 1 s of
+  48 kHz stereo; all outputs decode as AAC-LC. Keep `libakaudiocodec` FFI as
+  the fallback until low-bitrate quality is compared with the vendor stream.
 - Use the daemon's no-resample audio path: shipped AI/AO open the filter only
   when resampling is enabled, and the daemon disables it. Equal-rate PCM is a
   pass-through; do not port `libakaudiofilter`. A later feature that enables
@@ -242,8 +242,8 @@ the new path; `libakaudiofilter` is not loaded.
 - After one stable fleet release, remove the C vendor-daemon sources and the
   unused vendor libraries from `cross-compile/vendor-daemon/lib/`, the build,
   and the SD-card payload. Keep only an explicitly enabled codec FFI fallback,
-  if one is still used, and the required loader/libc runtime files; H.264 and
-  AAC-LC are handled by the Rust backends.
+  if one is still used, and the required loader/libc runtime files; H.264 is
+  handled by the Rust backend and AAC-LC by the vendored fixed-point encoder.
 - Remove stale comments and docs that imply the C daemon or the 18-library link
   set still exists. Update `video-flow.md` and the new inventory where facts
   changed.
@@ -261,9 +261,10 @@ describe the shipped architecture.
 
 ## Optional follow-ups (not part of this plan's exit)
 
-- Validate the implemented `rusty_aac` AAC-LC encoder on ARMv5TE before
-  removing the `libakaudiocodec` FFI fallback: real-time CPU, memory, output
-  conformance, and quality at the daemon's low mono bitrates.
+- Compare the integrated fixed-point AAC encoder with the vendor AAC stream at
+  the daemon's low mono bitrates before removing the `libakaudiocodec` FFI
+  fallback; real-time CPU and decode conformance are already validated on the
+  camera.
 - If the preferred public Hantro 8290 port cannot be validated, fall back to
   the `libakstreamenc` FFI wrapper in Phase 3; do not write a new H.264 encoder
   from scratch.

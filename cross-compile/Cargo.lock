@@ -132,6 +132,7 @@ dependencies = [
 name = "anyka-sdk"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "libc",
  "rusty_aac",
  "thiserror",

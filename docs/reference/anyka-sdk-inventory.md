@@ -42,9 +42,9 @@ and the reachable libraries gives a different picture:
 | `libmpi_osd` | V1.1.03 | platform V1.1.03 matches | OSD drawing/font/DMA memory | port |
 | `libplat_ai` | V2.5.03 | platform V1.3.06 | microphone PCM capture | port PCM path; avoid filter where possible |
 | `libplat_ao` | V1.2.02 | platform V1.2.02 matches | speaker PCM playback | port |
-| `libmpi_aenc` | V2.2.12 | platform V1.1.09; UVC V2.1.03 | AAC encode stream wrapper | port wrapper; use the pure-Rust AAC-LC encoder |
+| `libmpi_aenc` | V2.2.12 | platform V1.1.09; UVC V2.1.03 | AAC encode stream wrapper | port wrapper; use the fixed-point AAC-LC encoder in `anyka-sdk::audio::aac` |
 | `libakstreamenc` | V1.10.07 | no source; UVC header V1.9.18 | hardware H.264/JPEG encoder + bitstream | replace with public Hantro 8290 stack; FFI fallback |
-| `libakaudiocodec` | V1.16.00 | no source; UVC header V1.15.00 | audio codec pack | pure-Rust AAC-LC prototype is too slow on ARMv5TE; public fixed-point `vo-aacenc` benchmarked ~36x faster and is the replacement path; FFI remains until integrated |
+| `libakaudiocodec` | V1.16.00 | no source; UVC header V1.15.00 | audio codec pack | vendored fixed-point `vo-aacenc` now backs `anyka-sdk::audio::aac`; FFI remains the fallback until low-bitrate quality matches the vendor |
 | `libplat_ipcsrv` | — | platform | SDK diagnostic command server | drop; daemon never starts a server |
 | `libakaudiofilter` | V1.13.09 | no source | AEC/NR/AGC/resampler/ASLC/EQ | drop; shipped AI opens it only when resampling is enabled, which the daemon disables |
 
@@ -196,10 +196,13 @@ modules of one crate, not separate crates.
 - `libakaudiocodec` is a 1.0 MB codec pack with 1136 dynamic exports. The daemon
   only needs AAC encode. AAC encode is software fixed-point code, with no
   hardware AAC path in the SDK/firmware; the codec's only `/dev/mem` use is the
-  chip-ID check. `anyka-sdk::audio::aac` now replaces AAC-LC with the pure-Rust
-  `rusty_aac` encoder, but the 2027-01-01 ARMv5TE measurement showed it is only
-  near real-time at 8 kHz mono and slower than real-time at 16 kHz and above;
-  the FFI pack remains the AAC path until that performance gap is closed.
+  chip-ID check. `anyka-sdk::audio::aac` now replaces AAC-LC with the vendored
+  fixed-point `vo-aacenc` encoder (Apache-2.0) behind the existing API. The
+  earlier pure-Rust `rusty_aac` encoder was too slow on ARMv5TE (7.86 s for
+  8 s of 8 kHz mono); the integrated fixed-point encoder measured 248/200/280 ms
+  of encoder time for 8 kHz mono 8 s, 16 kHz mono 4 s and 48 kHz stereo 1 s on
+  the camera. The FFI pack remains the fallback until low-bitrate quality is
+  compared with the vendor stream. See the deep dive for the measurements.
 
 ### Diagnostic IPC, stubs, and dead weight
 

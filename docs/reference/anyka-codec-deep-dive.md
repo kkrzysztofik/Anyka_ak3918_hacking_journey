@@ -9,7 +9,7 @@ Status: binary analysis plus H.264/AAC Rust implementation in `anyka-sdk`
 | Component | Shipped | What it is | Rust replacement verdict |
 |---|---|---|---|
 | `libakstreamenc` | V1.10.07 | full H.264/JPEG encoder + HX280 ASIC controller | replace with a public Hantro 8290 implementation; FFI is the fallback |
-| `libakaudiocodec` | V1.16.00 | 1 MB codec pack; daemon needs only AAC-LC encode | pure-Rust `rusty_aac` exists but is not fast enough on ARMv5TE; FFI remains the AAC path |
+| `libakaudiocodec` | V1.16.00 | 1 MB codec pack; daemon needs only AAC-LC encode | vendored fixed-point `vo-aacenc` backs `anyka-sdk::audio::aac`; FFI remains the fallback until low-bitrate quality matches the vendor |
 | `libplat_vi` + `libakispsdk` | V2.3.01 / ioctl wrapper | V4L2 capture, sensor/ISP setup, 94 ISP ioctl wrappers | port to Rust; the surface is wide but mechanical |
 | `libplat_ai` / `libplat_ao` | V2.5.03 / V1.2.02 | PCM devices plus optional filter | port PCM; drop `libakaudiofilter` for the daemon's disabled-filter configuration |
 
@@ -284,51 +284,50 @@ So the practical answer is: do not plan on an AAC hardware encoder. If a
 complete Rust AAC encoder is adopted, it is a software encoder; no hardware
 control work is needed for AAC.
 
-### Replacement outlook
+### Replacement status
 
 Unlike the video encoder, the AAC encoder is a separable ~120 KB fixed-point
 component inside a much larger pack. Replacing only AAC removes the whole 1 MB
 codec library from the daemon payload. `anyka-sdk::audio::aac` now implements
-AAC-LC with [`rusty_aac`](https://crates.io/crates/rusty_aac) 2.3.1
-(Apache-2.0, scalar build): interleaved 16-bit PCM input, the nine vendor
-sample rates, mono/stereo, vendor default bitrates, raw AAC access units or
-7-byte ADTS frames, and streaming output. Host tests decode the 8 kHz mono and
-48 kHz stereo output, and `ffprobe`/`ffmpeg` accept the `aac_probe` files.
+AAC-LC on vendored fixed-point `vo-aacenc` sources (VisualOn/Stagefright,
+Apache-2.0, commit `a277487e051e92e99a532294eed3c673f4d879f2`). The crate
+compiles the portable C sources statically through `build.rs` and a small C
+shim; the optional ARMv5E assembly is not vendored. The public API is
+unchanged: interleaved 16-bit PCM, the nine vendor sample rates, mono/stereo,
+vendor default bitrates, raw AAC access units or 7-byte ADTS frames, and frame
+timestamps in 1024-sample units. Encoding is synchronous: each complete
+1024-sample block emits one frame immediately, partial blocks carry across
+`push_pcm` calls, and `finish` zero-pads a trailing partial block into one
+final frame. The earlier two-frame streaming lookahead is gone.
 
-It is not yet production-validated: the crate uses floating point, and its
-quality at low mono bitrates (16–32 kbps) still needs comparison with the
-vendor encoder. On 2027-01-01 the bench camera (`192.168.2.198`, vendor daemon
-still running) ran `aac_probe`:
+The previous pure-Rust `rusty_aac` 2.3.1 prototype (Apache-2.0, scalar) passed
+host decode tests but was too slow on the ARMv5TE CPU: 7.86 s wall for 8 s of
+8 kHz mono, 7.52 s for 4 s of 16 kHz mono, and 8.72 s for 1 s of 48 kHz stereo.
+It remains a test-only dependency used to decode frames in host tests. A
+standalone portable-C `vo-aacenc` benchmark on the same clips measured 0.26,
+0.20 and 0.30 s wall, and all outputs decoded as AAC-LC.
 
-| Input | Wall time | CPU time | Result |
+On 2027-01-01 the bench camera (`192.168.2.198`, vendor daemon left running)
+ran the integrated `aac_probe`. Its internal timer covers `push_pcm` and
+`finish` only, not the example's soft-float sine generation or file write:
+
+| Input | Encode time | Real-time factor | Output |
 |---|---:|---:|---|
-| 8 kHz mono, 8 s | 7.86 s | 5.88 s | ~1× real-time, no margin |
-| 16 kHz mono, 4 s | 7.52 s | 5.65 s | ~1.9× slower than real-time |
-| 48 kHz stereo, 1 s | 8.72 s | 6.55 s | ~8.7× slower than real-time |
+| 8 kHz mono, 8 s | 248 ms | ~32x | 63 frames, 16,569 bytes |
+| 16 kHz mono, 4 s | 200 ms | ~20x | 63 frames, 16,569 bytes |
+| 48 kHz stereo, 1 s | 280 ms | ~3.6x | 47 frames, 16,371 bytes |
 
-The 8 kHz mono and 48 kHz stereo files decoded cleanly as AAC-LC, but the
-encoder is not viable for real-time use at 16 kHz or higher and is borderline
-at the daemon's 8 kHz setting. Streaming also adds a two-frame lookahead
-(256 ms at 8 kHz).
+The full probe process still took 1.11 s, 1.06 s and 0.92 s wall; most of the
+remaining time is tone generation. All three files decode as AAC-LC with
+`ffprobe`/`ffmpeg`. Host tests decode the 8 kHz mono and 48 kHz stereo output
+and cover all nine sample rates, synchronous cadence, partial-block carry,
+zero-padded finish, and raw/ADTS parity. The portable C build with the project
+cross toolchain needs only libc.
 
-**Public fixed-point alternative.** `vo-aacenc` (VisualOn/Stagefright, the
-public Apache-2.0 encoder at <https://github.com/mstorsjo/vo-aacenc>,
-commit `a277487e051e92e99a532294eed3c673f4d879f2`) uses fixed-point arithmetic
-and has ARMv5E code paths. It builds for the camera with the existing toolchain
-and was benchmarked on `.198` on the same sine inputs:
-
-| Input | ARMv5E asm build | Portable C build |
-|---|---:|---:|
-| 8 kHz mono, 8 s | 0.22 s wall / 0.12 s CPU | 0.26 s wall / 0.17 s CPU |
-| 16 kHz mono, 4 s | 0.17 s wall / 0.11 s CPU | 0.20 s wall / 0.14 s CPU |
-| 48 kHz stereo, 1 s | 0.24 s wall / 0.17 s CPU | 0.30 s wall / 0.18 s CPU |
-
-All outputs decode as AAC-LC with `ffprobe`/`ffmpeg`. That is ~36x faster than
-the soft-float Rust encoder at 8 kHz and has a huge real-time margin at every
-rate. The ARMv5E assembly build emits GNU assembler register-conflict warnings;
-the portable C fixed-point build is only slightly slower and warning-free. Use
-`vo-aacenc` as the AAC encoder, with `libakaudiocodec` FFI as the fallback until
-the integrated output is quality-validated against the vendor stream.
+Quality against the vendor encoder at low mono bitrates has not yet been
+compared. Keep `libakaudiocodec` FFI as the runtime fallback in the daemon until
+that check passes; once it does, the 1 MB codec pack can be dropped from the
+payload.
 
 The repository's `libakaudiocodec.a` archive has per-codec object files and
 shows the AAC encoder object split, but the archive's `aacenc.o` sizes are not
@@ -419,6 +418,7 @@ its `R_ARM_ABS32`/`R_ARM_RELATIVE` relocations, not from the older header.
   table before enabling the Rust FFI layer.
 - A direct A/B decode of the AAC/VENC output against the C daemon; do not
   assume bit-identical compressed frames.
-- Validate the implemented pure-Rust AAC encoder on an actual ARMv5TE camera:
-  real-time CPU/memory and audio quality at the daemon's mono low-bitrate
-  settings.
+- A/B the vendored fixed-point AAC output against the vendor stream at the
+  daemon's low mono bitrates before removing the `libakaudiocodec` fallback;
+  real-time performance and decode conformance are already validated on the
+  camera.

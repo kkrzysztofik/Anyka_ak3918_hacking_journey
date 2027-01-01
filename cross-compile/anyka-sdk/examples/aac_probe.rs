@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Encode a sine tone with the pure-Rust AAC-LC encoder and write ADTS.
+//! Encode a sine tone with the fixed-point AAC-LC encoder and write ADTS.
 //!
 //! Usage: aac_probe [output.aac] [sample_rate] [channels] [seconds]
 
@@ -7,6 +7,7 @@ use std::env;
 use std::error::Error;
 use std::fs::File;
 use std::io::Write;
+use std::time::Instant;
 
 use anyka_sdk::audio::aac::{AacConfig, AacEncoder, AacHeaderMode};
 
@@ -40,8 +41,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    let started = Instant::now();
     let mut encoded = encoder.push_pcm(&pcm)?;
     encoded.extend(encoder.finish()?);
+    let encode_ms = started.elapsed().as_millis();
     let mut file = File::create(&output_path)?;
     let mut total = 0usize;
     for frame in &encoded {
@@ -50,7 +53,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     file.flush()?;
     eprintln!(
-        "wrote {} AAC frames, {} bytes, {} Hz, {} channel(s) to {output_path}",
+        "wrote {} AAC frames, {} bytes, {} Hz, {} channel(s) to {output_path} (encoded in {encode_ms} ms)",
         encoded.len(),
         total,
         sample_rate,

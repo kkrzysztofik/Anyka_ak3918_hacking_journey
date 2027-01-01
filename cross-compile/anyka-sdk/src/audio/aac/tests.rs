@@ -1,5 +1,11 @@
 use super::*;
 
+#[test]
+fn test_aac_encoder_is_send() {
+    fn assert_send<T: Send>() {}
+    assert_send::<AacEncoder>();
+}
+
 fn sine_pcm(sample_rate: u32, channels: u8, frames: usize) -> Vec<i16> {
     let mut out = Vec::with_capacity(frames * channels as usize);
     for index in 0..frames {
@@ -68,7 +74,7 @@ fn test_aac_config_validation_matches_vendor_limits() {
 }
 
 #[test]
-fn test_aac_streaming_cadence_and_pts() {
+fn test_aac_synchronous_cadence_and_pts() {
     let config = AacConfig::new(8_000, 1).expect("valid config");
     let mut encoder = AacEncoder::new(config).expect("encoder");
     assert_eq!(encoder.config(), &config);
@@ -77,28 +83,14 @@ fn test_aac_streaming_cadence_and_pts() {
     for block in 0..4 {
         let chunk = &tone[block * 1024..(block + 1) * 1024];
         let frames = encoder.push_pcm(chunk).expect("push");
-        match block {
-            0 | 1 => assert!(frames.is_empty()),
-            2 => {
-                assert_eq!(frames.len(), 1);
-                assert_eq!(frames[0].pts_samples, 0);
-            }
-            3 => {
-                assert_eq!(frames.len(), 1);
-                assert_eq!(frames[0].pts_samples, 1024);
-            }
-            _ => unreachable!(),
-        }
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].pts_samples, block as u64 * 1024);
+        assert_eq!(frames[0].duration_samples, 1024);
+        assert!(!frames[0].data.is_empty());
         emitted.extend(frames);
     }
-    let tail = encoder.finish().expect("finish");
-    assert_eq!(
-        tail.iter()
-            .map(|frame| frame.pts_samples)
-            .collect::<Vec<_>>(),
-        vec![2048, 3072, 4096]
-    );
-    emitted.extend(tail);
+    assert_eq!(emitted.len(), 4);
+    assert!(encoder.finish().expect("finish").is_empty());
     assert!(
         emitted
             .iter()
@@ -112,20 +104,66 @@ fn test_aac_streaming_cadence_and_pts() {
 }
 
 #[test]
+fn test_aac_carries_partial_blocks_across_pushes() {
+    let config = AacConfig::new(8_000, 1).expect("valid config");
+    let mut encoder = AacEncoder::new(config).expect("encoder");
+    let tone = sine_pcm(8_000, 1, 1024 * 2);
+
+    assert!(encoder.push_pcm(&tone[..500]).expect("first").is_empty());
+    let second = encoder.push_pcm(&tone[500..1524]).expect("second");
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].pts_samples, 0);
+    let third = encoder.push_pcm(&tone[1524..]).expect("third");
+    assert_eq!(third.len(), 1);
+    assert_eq!(third[0].pts_samples, 1024);
+    assert!(encoder.finish().expect("finish").is_empty());
+}
+
+#[test]
+fn test_aac_finish_pads_partial_frame() {
+    let config = AacConfig::new(8_000, 1).expect("valid config");
+    let mut encoder = AacEncoder::new(config).expect("encoder");
+    let tone = sine_pcm(8_000, 1, 1024 * 2 + 300);
+
+    let mut frames = encoder.push_pcm(&tone).expect("push");
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].pts_samples, 0);
+    assert_eq!(frames[1].pts_samples, 1024);
+
+    let tail = encoder.finish().expect("finish");
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].pts_samples, 2048);
+    assert_eq!(tail[0].duration_samples, 1024);
+    frames.extend(tail);
+
+    let asc = rusty_aac::audio_specific_config_bytes(8_000, 1);
+    let mut decoder = rusty_aac::AacDecoder::with_config_bytes(&asc).expect("decoder");
+    for frame in &frames {
+        let decoded = decoder
+            .decode(&frame.data, Some(frame.pts_samples as i64))
+            .expect("decode");
+        assert_eq!(decoded.sample_rate, 8_000);
+        assert_eq!(decoded.channels, 1);
+        assert_eq!(decoded.frames(), 1024);
+    }
+    assert!(encoder.finish().expect("second finish").is_empty());
+}
+
+#[test]
 fn test_aac_raw_frames_decode_at_8khz_mono() {
     let config = AacConfig::new(8_000, 1).expect("valid config");
     let mut encoder = AacEncoder::new(config).expect("encoder");
     let tone = sine_pcm(8_000, 1, 1024 * 3);
     let mut frames = Vec::new();
     for block in 0..3 {
-        frames.extend(
-            encoder
-                .push_pcm(&tone[block * 1024..(block + 1) * 1024])
-                .expect("push"),
-        );
+        let block_frames = encoder
+            .push_pcm(&tone[block * 1024..(block + 1) * 1024])
+            .expect("push");
+        assert_eq!(block_frames.len(), 1);
+        frames.extend(block_frames);
     }
-    frames.extend(encoder.finish().expect("finish"));
-    assert_eq!(frames.len(), 4);
+    assert!(encoder.finish().expect("finish").is_empty());
+    assert_eq!(frames.len(), 3);
     let asc = rusty_aac::audio_specific_config_bytes(8_000, 1);
     let mut decoder = rusty_aac::AacDecoder::with_config_bytes(&asc).expect("decoder");
     for frame in &frames {
@@ -153,19 +191,28 @@ fn test_aac_adts_frames_match_raw_mode_and_decode() {
     let mut adts_frames = Vec::new();
     for block in 0..3 {
         let chunk = &tone[block * 1024 * 2..(block + 1) * 1024 * 2];
-        raw_frames.extend(raw_encoder.push_pcm(chunk).expect("push raw"));
-        adts_frames.extend(adts_encoder.push_pcm(chunk).expect("push adts"));
+        let raw_block = raw_encoder.push_pcm(chunk).expect("push raw");
+        let adts_block = adts_encoder.push_pcm(chunk).expect("push adts");
+        assert_eq!(raw_block.len(), 1);
+        assert_eq!(adts_block.len(), 1);
+        raw_frames.extend(raw_block);
+        adts_frames.extend(adts_block);
     }
-    raw_frames.extend(raw_encoder.finish().expect("finish raw"));
-    adts_frames.extend(adts_encoder.finish().expect("finish adts"));
+    assert!(raw_encoder.finish().expect("finish raw").is_empty());
+    assert!(adts_encoder.finish().expect("finish adts").is_empty());
     assert_eq!(raw_frames.len(), adts_frames.len());
-    assert_eq!(adts_frames.len(), 4);
+    assert_eq!(adts_frames.len(), 3);
     let mut decoder = rusty_aac::AacDecoder::new();
     for (raw, adts) in raw_frames.iter().zip(adts_frames.iter()) {
         assert_eq!(&adts.data[7..], raw.data.as_slice());
         let header = rusty_aac::parse_adts(&adts.data).expect("ADTS header");
         assert_eq!(header.object_type, 2);
-        assert_eq!(header.sample_rate, 48_000);
+        assert_eq!(
+            header.sample_rate,
+            48_000,
+            "header: {:02x?}",
+            &adts.data[..7]
+        );
         assert_eq!(header.channels, 2);
         assert_eq!(header.header_len, 7);
         assert_eq!(header.frame_length, adts.data.len());
@@ -187,4 +234,28 @@ fn test_aac_rejects_partial_interleaved_stereo_sample() {
         encoder.push_pcm(&[0i16; 3]),
         Err(AacError::InvalidPcmLength)
     ));
+    let tone = sine_pcm(48_000, 2, 1024);
+    let frames = encoder.push_pcm(&tone).expect("push after error");
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].pts_samples, 0);
+}
+
+#[test]
+fn test_aac_encodes_all_supported_sample_rates() {
+    for sample_rate in SUPPORTED_SAMPLE_RATES {
+        let config = AacConfig::new(sample_rate, 1).expect("valid config");
+        let mut encoder = AacEncoder::new(config).expect("encoder");
+        let tone = sine_pcm(sample_rate, 1, 1024);
+        let frames = encoder.push_pcm(&tone).expect("push");
+        assert_eq!(frames.len(), 1, "rate {sample_rate}");
+        assert!(!frames[0].data.is_empty(), "rate {sample_rate}");
+        assert!(encoder.finish().expect("finish").is_empty());
+
+        let asc = rusty_aac::audio_specific_config_bytes(sample_rate, 1);
+        let mut decoder = rusty_aac::AacDecoder::with_config_bytes(&asc).expect("decoder");
+        let decoded = decoder.decode(&frames[0].data, Some(0)).expect("decode");
+        assert_eq!(decoded.sample_rate, sample_rate);
+        assert_eq!(decoded.channels, 1);
+        assert_eq!(decoded.frames(), 1024);
+    }
 }
