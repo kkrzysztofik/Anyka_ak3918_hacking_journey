@@ -1,7 +1,8 @@
 # Anyka SDK VI/ISP capture — design
 
 Date: 2027-01-01
-Status: approved; implementation plan: `docs/plans/2027-01-01-anyka-sdk-vi-isp.md`
+Status: implemented and hardware-validated (`192.168.2.198`, 2027-01-01); see `## Implementation outcome`.
+Implementation plan: `docs/plans/2027-01-01-anyka-sdk-vi-isp.md` (pending retirement)
 Parent design: `docs/plans/2026-12-31-anyka-sdk-rust-design.md`
 Parent plan: `docs/plans/2026-12-31-anyka-sdk-rust.md`
 Reference evidence: `docs/reference/anyka-codec-deep-dive.md`, `docs/reference/anyka-sdk-inventory.md`
@@ -487,3 +488,18 @@ a problem:
 The implementation plan is `docs/plans/2027-01-01-anyka-sdk-vi-isp.md`. It pins
 the derived 32-bit ARM ABI constants, orders the test-first tasks, and ends
 with the oracle and `vi_probe` run on the bench camera.
+
+
+## Implementation outcome
+
+Implemented on `feat/anyka-sdk-vi-isp` as the low-level `sys::v4l2`/`sys::isp` ABI, pure `isp::config`/`isp::modules`, `isp::start`, `vi::{Vi, ViFrame}`, and `examples/vi_probe.rs`. Host: 132 tests pass; Clippy with `-D warnings`, `cargo fmt --check`, and the ARM release build of `vi_probe` pass. The ARM probe links only `libc.so.0` and `libgcc_s.so.1`; it links no vendor video library.
+
+Bench evidence (`192.168.2.198`, `/data/sensor/isp_gc1084.conf`, sensor `0x1084`, style 0, version `3.05_032401`):
+
+- The camera exposes only `sensor_id` and `reserved_mem_size` in `/sys/ak_info_dump`; `sensor_if` is absent. Directory loading now treats a missing sensor-interface hint as DVP, and the probe loaded `isp_gc1084.conf`.
+- The shipped C oracle (`libplat_vi`, 1280x720) reports `set_channel_attr` and `capture_on` returning 0. Its first usable frame has `main_len = 1,382,400`, `sub_len = 345,600`, `seq_no = 4`, and `ts = 16,565,790 ms`, after three failed/dropped attempts. Raw main frames are planar I420 (Y, then U, then V): decoding them as `yuv420p` yields a coherent image, while decoding as NV12 produces severe color tearing. The design's NV12 belief is wrong for this VI path; the existing H.264 I420 layout matches, subject to the next phase's stride/plane checks.
+- `vi_probe` passed three cycles of ten frames, two separate one-cycle processes, and a monitored twelve-cycle run. Every cycle reported sensor 1280x720, the lengths above, no uniform main frames, distinct consecutive main hashes, strictly increasing sequence and timestamps within the capture session, and `pool.free_bytes() == capacity` (25,165,824) after the `Vi` was dropped. In the monitored run, open fds settled at 6, maps at 19, and VmRSS at 736 kB after warmup. Observed timestamp gaps were 60–200 ms because the probe performs two full-frame scans per frame on ARMv5TE before reading the next frame; that is a probe-processing limit, not a driver timestamp error.
+- The shipped 1280x960 3D-NR reference allocation (2,764,800 bytes), 2,306,048-byte capture slots, 640x480 sub-allocation floor, and four-buffer capture all worked on hardware; no evidence required changing them. Host tests cover warmup drops, zero timestamps, EAGAIN/EINTR retries, outstanding-frame rejection, clone-aware requeue, deferred requeue errors, and single-pool exclusivity.
+- `vendor-daemon` was disabled through the supervisor for the runs and re-enabled afterwards. It restarted with all three sockets, resumed ~15 fps encoding, and `/api/diagnostics` reported `status: healthy`, `degraded_services: []`, and a stream frame age of 28–34 ms.
+
+Deviations from the plan/design: directory matching checks the MIPI tag over the whole file name; a missing `sensor_if` defaults to DVP; `SensorCfg` exposes `source()`, `sensor_id()`, and `style_id()`; and the actual chroma layout is planar I420, not NV12, so the next phase should prefer the existing I420 backend layout rather than adding an NV12 conversion. The implementation plan remains at `docs/plans/2027-01-01-anyka-sdk-vi-isp.md`; it is not deleted here because repository rule 1 requires explicit written permission for deletion. Retire it once approved.
