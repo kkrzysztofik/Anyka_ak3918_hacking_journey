@@ -1,7 +1,7 @@
 # Anyka SDK VI/ISP capture — design
 
 Date: 2027-01-01
-Status: proposed; awaiting design approval
+Status: approved; implementation plan: `docs/plans/2027-01-01-anyka-sdk-vi-isp.md`
 Parent design: `docs/plans/2026-12-31-anyka-sdk-rust-design.md`
 Parent plan: `docs/plans/2026-12-31-anyka-sdk-rust.md`
 Reference evidence: `docs/reference/anyka-codec-deep-dive.md`, `docs/reference/anyka-sdk-inventory.md`
@@ -229,10 +229,11 @@ surface only needs the slices and metadata. `ChannelAttr` carries normalized
 `crop`, `main`, and `sub` resolutions; the sensor maximum is queried with
 `sensor_resolution()`, not encoded in the attribute. `set_channel_attr` aligns
 width to 32 and height to 8, validates main against the sensor resolution and
-the library's supported range (observed 640..1280 by 480..960), requires sub >=
-18x18 and sub <= main, and requires a positive aligned crop. The probe uses
-main 1280x720, sub 640x360, crop 1280x720. The old inverted-max wire layout is
-not part of this API.
+the library's supported range (observed 640..1280 by 480..960), requires sub
+width 18..=640 and height 18..=480 (the shipped setter's sub validation), sub
+<= main, and a positive aligned crop inside the sensor. The probe uses main
+1280x720, sub 640x360, crop 1280x720. The old inverted-max wire layout is not
+part of this API.
 
 ## Sensor config and ISP startup
 
@@ -483,6 +484,6 @@ a problem:
   usable frames; reset warm-up on each capture_on.
 - Use `mockall`/a fake V4L2-ISP boundary for state-machine tests.
 
-The builder still needs to produce the detailed implementation plan (module
-order, task breakdown, and test-first steps), derive the V4L2/ISP ABI constants
-from the vendored headers, and run the oracle and probe on the bench camera.
+The implementation plan is `docs/plans/2027-01-01-anyka-sdk-vi-isp.md`. It pins
+the derived 32-bit ARM ABI constants, orders the test-first tasks, and ends
+with the oracle and `vi_probe` run on the bench camera.
