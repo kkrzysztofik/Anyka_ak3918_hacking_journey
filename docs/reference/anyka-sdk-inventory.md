@@ -44,7 +44,7 @@ and the reachable libraries gives a different picture:
 | `libplat_ao` | V1.2.02 | platform V1.2.02 matches | speaker PCM playback | port |
 | `libmpi_aenc` | V2.2.12 | platform V1.1.09; UVC V2.1.03 | AAC encode stream wrapper | port wrapper; use the pure-Rust AAC-LC encoder |
 | `libakstreamenc` | V1.10.07 | no source; UVC header V1.9.18 | hardware H.264/JPEG encoder + bitstream | replace with public Hantro 8290 stack; FFI fallback |
-| `libakaudiocodec` | V1.16.00 | no source; UVC header V1.15.00 | audio codec pack | AAC-LC via pure-Rust `rusty_aac`; FFI fallback remains |
+| `libakaudiocodec` | V1.16.00 | no source; UVC header V1.15.00 | audio codec pack | pure-Rust AAC-LC prototype is too slow on ARMv5TE; FFI remains the AAC path |
 | `libplat_ipcsrv` | — | platform | SDK diagnostic command server | drop; daemon never starts a server |
 | `libakaudiofilter` | V1.13.09 | no source | AEC/NR/AGC/resampler/ASLC/EQ | drop; shipped AI opens it only when resampling is enabled, which the daemon disables |
 
@@ -197,8 +197,9 @@ modules of one crate, not separate crates.
   only needs AAC encode. AAC encode is software fixed-point code, with no
   hardware AAC path in the SDK/firmware; the codec's only `/dev/mem` use is the
   chip-ID check. `anyka-sdk::audio::aac` now replaces AAC-LC with the pure-Rust
-  `rusty_aac` encoder; the FFI pack remains only as a fallback until ARMv5TE
-  performance and low-bitrate quality are validated.
+  `rusty_aac` encoder, but the 2027-01-01 ARMv5TE measurement showed it is only
+  near real-time at 8 kHz mono and slower than real-time at 16 kHz and above;
+  the FFI pack remains the AAC path until that performance gap is closed.
 
 ### Diagnostic IPC, stubs, and dead weight
 

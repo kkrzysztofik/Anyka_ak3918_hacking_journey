@@ -183,8 +183,10 @@ needs `libmpi_osd` or the `libplat_ipcsrv` registration.
   frame send/read, and play-status.
 - Keep the AAC-LC encoder in `anyka-sdk::audio::aac` on `rusty_aac` 2.3.1
   (streaming, 16-bit interleaved PCM, raw AAC access units or 7-byte ADTS
-  frames, vendor default bitrates). Keep the `libakaudiocodec` FFI wrapper only
-  as a fallback if ARMv5TE real-time performance or low-bitrate quality fails.
+  frames, vendor default bitrates). The 2027-01-01 camera measurement (7.86 s
+  for 8 s of 8 kHz mono, 7.52 s for 4 s of 16 kHz mono, 8.72 s for 1 s of
+  48 kHz stereo) keeps `libakaudiocodec` FFI as the AAC path until a faster
+  encoder is available.
 - Use the daemon's no-resample audio path: shipped AI/AO open the filter only
   when resampling is enabled, and the daemon disables it. Equal-rate PCM is a
   pass-through; do not port `libakaudiofilter`. A later feature that enables

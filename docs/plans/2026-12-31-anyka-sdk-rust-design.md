@@ -1,7 +1,7 @@
 # Anyka SDK Rust replacement — design
 
 Date: 2026-12-31
-Status: accepted; H.264 and AAC backends implemented in `anyka-sdk`, hardware/perf validation and daemon integration in progress
+Status: accepted; H.264 validated on hardware, AAC pure-Rust prototype fails real-time at 16 kHz+, daemon integration in progress
 Reference: `docs/reference/anyka-sdk-inventory.md`
 Deep dive: `docs/reference/anyka-codec-deep-dive.md`
 
@@ -14,10 +14,11 @@ the daemon loses the C wrapper stack, its `--allow-shlib-undefined` link hacks,
 and its two IPC stubs.
 
 H.264 is a Rust port of the public Hantro 8290 stack, not an FFI dependency on
-`libakstreamenc`. AAC-LC is a pure-Rust software encoder using `rusty_aac`
-2.3.1 (Apache-2.0), not an FFI dependency on `libakaudiocodec`. Both vendor
-codec FFI seams remain fallback-only until hardware and ARMv5TE validation
-passes. Everything else in the daemon's reachable vendor set is ported.
+`libakstreamenc`; its bench-camera probe passed on 2027-01-01. AAC-LC has a
+pure-Rust implementation using `rusty_aac` 2.3.1 (Apache-2.0), but the ARMv5TE
+measurement shows it is only near real-time at 8 kHz mono and too slow at
+16 kHz and above, so `libakaudiocodec` FFI remains the AAC path for now.
+Everything else in the daemon's reachable vendor set is still to be ported.
 
 ## Success
 
@@ -235,8 +236,9 @@ accounting cannot disagree.
 1. Adopt the public Hantro 8290 stack for H.264 by porting the GPL
    `ak-venc` H.264/rate-control/register code to Rust and driving it through
    UIO/ION. `libxmvenc` is a reference; `libakstreamenc` FFI is the fallback.
-2. Adopt the pure-Rust AAC-LC encoder (`rusty_aac` 2.3.1) in `anyka-sdk`, with
-   `libakaudiocodec` FFI as fallback until ARMv5TE performance and quality
-   validation pass.
+2. Keep `libakaudiocodec` FFI as the AAC path. The pure-Rust `rusty_aac` 2.3.1
+   prototype is retained but needs a faster encoder before replacing it: on
+   ARMv5TE it measured 7.86 s wall for 8 s of 8 kHz mono, 7.52 s for 4 s of
+   16 kHz mono, and 8.72 s for 1 s of 48 kHz stereo.
 3. Keep `vendor-daemon` as a separate process and preserve its IPC ABI through
    the port, rather than folding it into `onvif-rust` now.

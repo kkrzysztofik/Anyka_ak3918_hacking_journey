@@ -9,7 +9,7 @@ Status: binary analysis plus H.264/AAC Rust implementation in `anyka-sdk`
 | Component | Shipped | What it is | Rust replacement verdict |
 |---|---|---|---|
 | `libakstreamenc` | V1.10.07 | full H.264/JPEG encoder + HX280 ASIC controller | replace with a public Hantro 8290 implementation; FFI is the fallback |
-| `libakaudiocodec` | V1.16.00 | 1 MB codec pack; daemon needs only AAC-LC encode | replace AAC-LC with pure-Rust `rusty_aac`; FFI fallback remains |
+| `libakaudiocodec` | V1.16.00 | 1 MB codec pack; daemon needs only AAC-LC encode | pure-Rust `rusty_aac` exists but is not fast enough on ARMv5TE; FFI remains the AAC path |
 | `libplat_vi` + `libakispsdk` | V2.3.01 / ioctl wrapper | V4L2 capture, sensor/ISP setup, 94 ISP ioctl wrappers | port to Rust; the surface is wide but mechanical |
 | `libplat_ai` / `libplat_ao` | V2.5.03 / V1.2.02 | PCM devices plus optional filter | port PCM; drop `libakaudiofilter` for the daemon's disabled-filter configuration |
 
@@ -185,6 +185,12 @@ this GPLv3 repository; `libxmvenc` remains a reference. The ported stack in
 - a `venc_probe` example that encodes synthetic 1280x720 YUV with the real
   hardware backend and writes Annex B.
 
+On 2027-01-01 the bench camera (`192.168.2.198`, AK3918EV200) ran
+`venc_probe`: 10 frames of 1280x720 Constrained Baseline level 3.0 (one IDR
+plus nine P frames), 20,219 bytes, all ten decoded cleanly by ffmpeg. The C
+daemon was disabled through the supervisor for the probe and re-enabled
+afterward; onvif-rust reattached and normal encoding resumed.
+
 The EV200 UIO driver (`drivers/uio/uio_video_codec.c` in the public EV200
 kernel source) requests the IRQ on open but leaves it disabled until
 `AKUIO_WAIT_IRQ`; its handler only wakes the waiter and does not clear the
@@ -289,12 +295,22 @@ sample rates, mono/stereo, vendor default bitrates, raw AAC access units or
 7-byte ADTS frames, and streaming output. Host tests decode the 8 kHz mono and
 48 kHz stereo output, and `ffprobe`/`ffmpeg` accept the `aac_probe` files.
 
-It is not yet validated on the camera: the crate uses floating point, has not
-been benchmarked on the ARMv5TE target, and its quality at low mono bitrates
-(16–32 kbps) needs comparison with the vendor encoder. Streaming uses a
-two-frame lookahead (256 ms at 8 kHz), so the audio path inherits that latency.
-Keep the `libakaudiocodec` FFI wrapper as the fallback until real-time
-performance and output quality are measured on the target.
+It is not yet production-validated: the crate uses floating point, and its
+quality at low mono bitrates (16–32 kbps) still needs comparison with the
+vendor encoder. On 2027-01-01 the bench camera (`192.168.2.198`, vendor daemon
+still running) ran `aac_probe`:
+
+| Input | Wall time | CPU time | Result |
+|---|---:|---:|---|
+| 8 kHz mono, 8 s | 7.86 s | 5.88 s | ~1× real-time, no margin |
+| 16 kHz mono, 4 s | 7.52 s | 5.65 s | ~1.9× slower than real-time |
+| 48 kHz stereo, 1 s | 8.72 s | 6.55 s | ~8.7× slower than real-time |
+
+The 8 kHz mono and 48 kHz stereo files decoded cleanly as AAC-LC, but the
+encoder is not viable for real-time use at 16 kHz or higher and is borderline
+at the daemon's 8 kHz setting. Keep `libakaudiocodec` FFI as the AAC path; a
+pure-Rust replacement needs a faster fixed-point encoder before cutover.
+Streaming also adds a two-frame lookahead (256 ms at 8 kHz).
 
 The repository's `libakaudiocodec.a` archive has per-codec object files and
 shows the AAC encoder object split, but the archive's `aacenc.o` sizes are not
