@@ -21,6 +21,15 @@ camera's sensor/ISP configuration, initialize the ISP, configure main and sub
 channels, capture frames through V4L2 USERPTR, and release them safely without
 linking any vendor video library.
 
+## Design principles
+
+`anyka-sdk` is the intended direct interface for the Rust application. The
+vendor-daemon IPC layer is transitional and will be removed, so its wire
+structs, command ordering, and compatibility shims must not leak into the SDK
+API. Preserve hardware-required behavior (buffer floors, 3D-NR reference
+geometry, private V4L2 commands) because the device needs it, but use clean
+Rust types, typed errors, RAII frame leases, and caller-owned shared state.
+
 ## Goals
 
 - Load and match the existing sensor ISP config (`/data/sensor/isp_gc1084.conf`
@@ -29,8 +38,7 @@ linking any vendor video library.
 - Open `/dev/isp_char` and `/dev/video0`, initialize the ISP from the loaded
   config, and keep the ISP device owned by the VI session.
 - Configure crop and main/sub resolutions with the vendor's alignment, range,
-  and V4L2 private-control behavior, normalized from the legacy inverted-max
-  wire layout used by the daemon protocol.
+  and V4L2 private-control behavior, using normalized Rust types.
 - Allocate the shipped 3D-NR reference buffer and register its addresses on the
   first channel setup.
 - Allocate four V4L2 USERPTR buffers from the shared ION pool, stream on/off,
@@ -125,8 +133,10 @@ These findings drive the boundaries below:
   is ignored. `ak_vi_get_channel_attr` reports the real sub in `main.max` and
   leaves `sub` zero, which is why the daemon wraps it. `onvif-rust` deliberately
   sends `main={1280,720,640,360}` and `sub={640,360,1280,720}` for the bench
-  camera. The Rust API normalizes these into crop/main/sub/sensor and keeps a
-  legacy-wire conversion for the daemon boundary.
+  camera. The SDK deliberately does not copy this wire layout; its API uses
+  normalized crop/main/sub fields and queries the sensor maximum from the
+  device. Any old wire mapping belongs to the retiring daemon layer, not to the
+  SDK.
 - **Capture is V4L2 USERPTR with four buffers.** One `/dev/video0` session
   produces both channels. Each buffer is one contiguous block containing main
   data, then sub data, then a third channel and motion-detect area. The main
@@ -216,13 +226,13 @@ impl ViFrame {
 drop performs `QBUF`. The main/sub physical addresses and offsets are available
 inside the crate for the next phase's VENC service, but the daemon-facing public
 surface only needs the slices and metadata. `ChannelAttr` carries normalized
-`crop`, `main`, `sub`, and `sensor` resolutions. `from_legacy_wire`/`to_legacy_wire`
-convert the daemon's 12-int `video_channel_attr` layout, including the inverted
-maxima, and are tested against the live `onvif-rust` vector. `set_channel_attr`
-aligns width to 32 and height to 8, validates against the shipped library's
-accepted main range (observed 640..1280 by 480..960 for this library), requires
-sub >= 18x18 and sub <= main, and requires a positive aligned crop. The probe
-uses main 1280x720, sub 640x360, sensor 1280x720, crop 1280x720.
+`crop`, `main`, and `sub` resolutions; the sensor maximum is queried with
+`sensor_resolution()`, not encoded in the attribute. `set_channel_attr` aligns
+width to 32 and height to 8, validates main against the sensor resolution and
+the library's supported range (observed 640..1280 by 480..960), requires sub >=
+18x18 and sub <= main, and requires a positive aligned crop. The probe uses
+main 1280x720, sub 640x360, crop 1280x720. The old inverted-max wire layout is
+not part of this API.
 
 ## Sensor config and ISP startup
 
@@ -375,9 +385,9 @@ Host tests:
   ioctl command constants match C-generated golden values for the 32-bit ARM
   headers. Structs use fixed-width 32-bit fields and explicit padding so host
   tests check the same layout the target uses.
-- Legacy wire conversion tests round-trip the live `onvif-rust` vector
-  (`main={1280,720,640,360}`, `sub={640,360,1280,720}`) and reject malformed
-  combinations at validation.
+- Clean channel-attribute validation tests: sensor-resolution upper bounds,
+  main/sub minima, sub <= main, alignment, and crop rules, with no daemon wire
+  encoding in the SDK.
 - Channel validation/alignment tests, buffer-size math tests for the live
   1280x720 / 640x360 vector, the 640x480 sub allocation floor, and a small-sensor
   fallback, plus drop-window/sequence/timestamp tests.
@@ -393,8 +403,8 @@ Hardware validation on `192.168.2.198`:
 
 1. With `vendor-daemon` stopped (ION and `/dev/video0` are single-owner), run a
    throwaway C oracle built from the shipped `libplat_vi`/`vi_demo` path. Capture
-   at least one frame at 1280x720 main and 640x360 sub with the same legacy wire
-   attribute layout as `onvif-rust`. Record the raw channel layout, timestamps,
+   at least one frame at 1280x720 main and 640x360 sub using the shipped
+   library's inverted attribute layout. Record the raw channel layout, timestamps,
    buffer lengths, and whether the chroma is NV12 or planar. This is evidence
    only and is not committed as production code.
 2. Deploy `vi_probe` to `/tmp`, run it with `/data/sensor`, capture a fixed
@@ -430,9 +440,9 @@ The phase exits when the host gates are clean, the ARM example builds, and
 - **Buffer-size/precondition quirks**. Mitigate by pinning the reference formulas
   and drop windows in tests and keeping allocation behind one helper so the
   one-block vs four-block choice can change.
-- **Channel-attribute wire mismatch**. The shipped inverted-max layout differs
-  from the normalized Rust fields. Mitigate by confining the legacy layout to
-  the conversion functions and pinning them with the live `onvif-rust` vector.
+- **Daemon-era assumptions leaking into the SDK**. The vendor-daemon IPC layer
+  is temporary. Keep its wire structs and handler ordering out of the SDK; any
+  transitional wire mapping belongs to the daemon adapter and is removed with it.
 - **3D-NR memory size/overflow**. The reference buffer is ~2.76 MB and its Y/U/V
   addresses are handed to the ISP. Mitigate by matching the shipped 1280x960
   geometry, allocating from the shared ION pool, and failing cleanly if the
@@ -455,9 +465,9 @@ The design makes these calls; they can be corrected if the builder check finds
 a problem:
 
 - Capture-only scope, with VENC service and VPSS/OSD/live ISP controls deferred.
-- `ChannelAttr` is normalized Rust data; the daemon's inverted-max 12-int
-  layout is confined to `from_legacy_wire`/`to_legacy_wire`, with the shipped
-  accepted main range as the validation gate.
+- `ChannelAttr` is normalized Rust data (`crop`, `main`, `sub`); the sensor
+  maximum comes from the device. The retiring daemon wire layout is not part of
+  the SDK API.
 - The shipped 3D-NR reference allocation/ioctl is included; the auto-FPS worker
   and its AWB-step write are deferred with the live ISP controls.
 - No ION cache sync by default; the probe freshness check is the gate, and a
