@@ -13,6 +13,7 @@ use thiserror::Error;
 
 use crate::h264::job::EncoderConfig;
 use crate::h264::rc::RcConfig;
+use crate::h264::registers::H8290Status;
 use crate::sys::ion::{IonBuffer, IonPool};
 use crate::sys::thread::spawn_worker;
 use crate::vi::{Vi, ViError, ViFrame};
@@ -23,6 +24,7 @@ const INPUT_QUEUE_CAPACITY: usize = 2;
 const OUTPUT_QUEUE_CAPACITY: usize = 4;
 const CAPTURE_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 const ENCODE_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_ENCODE_ATTEMPTS: usize = 4;
 
 /// Identifies one registered encoder stream within a [`VencService`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -109,6 +111,14 @@ pub enum VencError {
     /// ION allocation failed.
     #[error("ION allocation failed: {0}")]
     Ion(#[from] crate::sys::ion::IonError),
+    /// The encoder reported more output bytes than the output buffer holds.
+    #[error("encoder produced {bytes} bytes into a {capacity}-byte output buffer")]
+    OutputTooLarge {
+        /// Reported byte count.
+        bytes: usize,
+        /// Output buffer capacity.
+        capacity: usize,
+    },
     /// A worker thread could not be spawned.
     #[error("failed to spawn {role} worker: {source}")]
     Spawn {
@@ -201,6 +211,9 @@ impl SourceFrame {
 }
 
 /// Capture source consumed by the capture worker.
+///
+/// A source dropped after `start` must release its capture hardware; a
+/// thread-spawn failure drops the source without a separate `stop` call.
 pub(crate) trait FrameSource: Send {
     fn start(&mut self) -> Result<(), VencError>;
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<SourceFrame>, VencError>;
@@ -379,7 +392,43 @@ struct CaptureExit {
     result: Result<(), VencError>,
 }
 
-fn capture_worker(mut source: Box<dyn FrameSource>, shared: Arc<ServiceShared>) -> CaptureExit {
+struct PanicGuard<'a> {
+    shared: &'a ServiceShared,
+    role: &'static str,
+    armed: bool,
+}
+
+impl<'a> PanicGuard<'a> {
+    fn new(shared: &'a ServiceShared, role: &'static str) -> Self {
+        Self {
+            shared,
+            role,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PanicGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared
+                .fail(&VencError::WorkerPanicked { role: self.role });
+        }
+    }
+}
+
+fn capture_worker(source: Box<dyn FrameSource>, shared: Arc<ServiceShared>) -> CaptureExit {
+    let mut guard = PanicGuard::new(&shared, "capture");
+    let exit = capture_worker_inner(source, &shared);
+    guard.disarm();
+    exit
+}
+
+fn capture_worker_inner(mut source: Box<dyn FrameSource>, shared: &ServiceShared) -> CaptureExit {
     let mut result = Ok(());
     loop {
         if shared.is_shutdown() {
@@ -402,6 +451,16 @@ fn encode_worker(
     mut backend: Box<dyn EncodeBackend>,
     shared: Arc<ServiceShared>,
 ) -> Result<(), VencError> {
+    let mut guard = PanicGuard::new(&shared, "encode");
+    let result = encode_worker_inner(backend.as_mut(), &shared);
+    guard.disarm();
+    result
+}
+
+fn encode_worker_inner(
+    backend: &mut dyn EncodeBackend,
+    shared: &ServiceShared,
+) -> Result<(), VencError> {
     loop {
         let job = {
             let mut state = shared.lock()?;
@@ -409,7 +468,7 @@ fn encode_worker(
                 if state.shutdown {
                     return Ok(());
                 }
-                process_controls(backend.as_mut(), &mut state);
+                process_controls(backend, &mut state);
                 if let Some(job) = next_job(&mut state) {
                     break job;
                 }
@@ -445,7 +504,18 @@ fn encode_worker(
         };
         let timestamp_ms = frame.timestamp_ms;
         let sequence = frame.sequence;
-        let encoded = backend.encode_frame(stream, input, ENCODE_TIMEOUT);
+        let mut attempts = 0;
+        let encoded = loop {
+            attempts += 1;
+            match backend.encode_frame(stream, input, ENCODE_TIMEOUT) {
+                Err(VencError::Backend(HantroError::Status(H8290Status::BufferFull)))
+                    if attempts < MAX_ENCODE_ATTEMPTS =>
+                {
+                    continue;
+                }
+                other => break other,
+            }
+        };
         drop(frame);
         match encoded {
             Ok(payload) => {
@@ -554,7 +624,14 @@ impl EncodeBackend for HantroBackend {
         let done = self
             .device
             .encode_input(session_ref, input, output, timeout)?;
-        let data = output.bytes().get(..done.bytes).unwrap_or(&[]).to_vec();
+        let data = output
+            .bytes()
+            .get(..done.bytes)
+            .ok_or(VencError::OutputTooLarge {
+                bytes: done.bytes,
+                capacity: output.len(),
+            })?
+            .to_vec();
         Ok(EncodedPayload {
             data,
             intra: done.intra,
@@ -799,9 +876,14 @@ impl VencStream {
         if state.shutdown {
             return Err(VencError::StreamClosed);
         }
-        state
-            .controls
-            .push_back(ControlMessage::RequestIntra { stream: index });
+        let already_queued = state.controls.iter().any(|control| {
+            matches!(control, ControlMessage::RequestIntra { stream } if *stream == index)
+        });
+        if !already_queued {
+            state
+                .controls
+                .push_back(ControlMessage::RequestIntra { stream: index });
+        }
         drop(state);
         self.shared.cv.notify_all();
         Ok(())
@@ -835,6 +917,8 @@ impl VencStream {
             .map_err(|_| VencError::WorkerFailed("encoder worker stopped before replying".into()))?
     }
     /// Number of input frames dropped for this stream because its queue was full.
+    ///
+    /// Returns 0 if the service state lock is poisoned.
     pub fn dropped_frames(&self) -> u64 {
         self.shared
             .state
