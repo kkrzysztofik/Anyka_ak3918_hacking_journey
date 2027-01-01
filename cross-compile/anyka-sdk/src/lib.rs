@@ -7,3 +7,4 @@ pub mod h264;
 pub mod isp;
 pub mod sys;
 pub mod venc;
+pub mod vi;
