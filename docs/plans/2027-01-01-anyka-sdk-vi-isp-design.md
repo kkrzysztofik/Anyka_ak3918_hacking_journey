@@ -149,20 +149,20 @@ These findings drive the boundaries below:
   believed to be driver requirements.
 - **Channel setup also allocates a 3D-NR reference buffer.** On the first
   `set_channel_attr` the shipped library allocates a 1280x960 reference buffer
-  (about 2.76 MB), fills `AK_ISP_3D_NR_REF_ATTR` with its Y/U/V physical
-  addresses, and issues `AK_ISP_set_3d_nr_ref_attr`; it keeps the buffer for
-  the session.
+  (3,686,400 bytes; see below), fills `AK_ISP_3D_NR_REF_ATTR` with its Y/U/V
+  physical addresses, and issues `AK_ISP_set_3d_nr_ref_attr`; it keeps the
+  buffer for the session.
 - **The auto-FPS worker also touches AWB.** `isp_fps_main` writes the AWB step
   and starts a switch-FPS thread. Both are deferred with the live ISP controls;
   the probe captures at the default rate.
 - **The shipped VI path does no cache maintenance.** It maps the shared ION
   allocation with the same flags as `IonPool` and never issues `ION_IOC_SYNC`.
   The probe therefore has to prove frame freshness rather than assume it.
-- **The captured layout is believed to be NV12.** The vendor VENC code treats
+ - **The captured layout was expected to be NV12.** The vendor VENC code treats
   the UV plane as interleaved (Y followed by interleaved UV), while the H.264
-  backend currently configures I420 input. The capture phase will record the
-  actual layout in the oracle evidence; the VENC phase will choose between
-  NV12 support in the H.264 core and a conversion stage.
+  backend currently configures I420 input. The bench oracle showed planar I420
+  (see Implementation outcome), so the VENC phase should prefer the existing
+  I420 path rather than adding NV12 support.
 - **Memory is process-exclusive.** `IonPool::new` claims the whole reserved
   region and tracks its own free list. VI, the probe, and the future encoder
   service must share one pool. This phase adds a process-wide claim to
@@ -295,10 +295,12 @@ the reference's private channel-format structure. The private constants and
 structure layout are taken from the reference headers and pinned by tests.
 On its first call, `set_channel_attr` also allocates the 3D-NR reference buffer
 from the shared ION pool and registers its Y/U/V physical addresses with
-`AK_ISP_set_3d_nr_ref_attr`. For this library the allocation is 1280x960
-(2,764,800 bytes: 1.5x width*height for Y and 0.375x for each of U and V). The
-buffer stays alive for the session and is freed on close. The auto-FPS worker
-and AWB-step write are not started here.
+`AK_ISP_set_3d_nr_ref_attr`. The camera's shipped `libplat_vi.so` reserves
+1280x960 as `3*w*h` = 3,686,400 bytes: `2*w*h` (2,457,600) for Y and `w*h/2`
+(614,400) each for U and V. The repository's C source computes a smaller
+2.25x layout, but the device binary is authoritative and the SDK matches it.
+The buffer stays alive for the session and is freed on close. The auto-FPS
+worker and AWB-step write are not started here.
 
 Capture buffer math is a pure function, tested before any ioctl:
 
@@ -319,8 +321,8 @@ the sub slice starts at `main_len`; the extra allocation and offset behavior
 are preserved from the reference. Unit tests pin the live 1280x720 main /
 640x360 sub / 1280x720 sensor vector, a 640x480 sub case that exercises the
 allocation floor, and a small-sensor fallback. For the live vector one slot is
-2,306,048 bytes; four slots (about 9.2 MB) plus the 3D-NR buffer (about 2.76 MB)
-use roughly 12 MB of the 24 MiB reserved region, leaving limited headroom for
+2,306,048 bytes; four slots (about 8.8 MiB) plus the 3D-NR buffer (about 3.5 MiB)
+use roughly 12.3 MiB of the 24 MiB reserved region, leaving limited headroom for
 the next phase's encoder buffers.
 
 `capture_on` allocates one `IonBuffer` per V4L2 slot (four total) from the
@@ -393,7 +395,7 @@ Host tests:
 - Channel validation/alignment tests, buffer-size math tests for the live
   1280x720 / 640x360 vector, the 640x480 sub allocation floor, and a small-sensor
   fallback, plus drop-window/sequence/timestamp tests.
-- 3D-NR reference geometry/address math tests (1280x960, 2,764,800 bytes) and a
+ - 3D-NR reference geometry/address math tests (1280x960, 3,686,400 bytes, 2*w*h Y, w*h/2 U/V) and a
   fake ISP test that issues the reference-address write once per session.
 - A single-pool claim test for `IonPool::new` (second live pool fails cleanly;
   claim is released when the pool is dropped).
@@ -445,7 +447,7 @@ The phase exits when the host gates are clean, the ARM example builds, and
 - **Daemon-era assumptions leaking into the SDK**. The vendor-daemon IPC layer
   is temporary. Keep its wire structs and handler ordering out of the SDK; any
   transitional wire mapping belongs to the daemon adapter and is removed with it.
-- **3D-NR memory size/overflow**. The reference buffer is ~2.76 MB and its Y/U/V
+ - **3D-NR memory size/overflow**. The reference buffer is ~3.69 MB and its Y/U/V
   addresses are handed to the ISP. Mitigate by matching the shipped 1280x960
   geometry, allocating from the shared ION pool, and failing cleanly if the
   pool cannot satisfy it.
@@ -459,7 +461,7 @@ The phase exits when the host gates are clean, the ARM example builds, and
 - **ION exclusivity and budget**. Mitigate by enforcing one live pool in
   `IonPool::new`, sharing it, and making the probe's prerequisite
   (vendor-daemon stopped) explicit. Four slots plus the 3D-NR buffer already use
-  about 12 MB of the 24 MiB region, so the next phase needs a buffer budget.
+  about 12.3 MiB of the 24 MiB region, so the next phase needs a buffer budget.
 
 ## Decisions and what is left to the builder
 
@@ -492,14 +494,15 @@ with the oracle and `vi_probe` run on the bench camera.
 
 ## Implementation outcome
 
-Implemented on `feat/anyka-sdk-vi-isp` as the low-level `sys::v4l2`/`sys::isp` ABI, pure `isp::config`/`isp::modules`, `isp::start`, `vi::{Vi, ViFrame}`, and `examples/vi_probe.rs`. Host: 132 tests pass; Clippy with `-D warnings`, `cargo fmt --check`, and the ARM release build of `vi_probe` pass. The ARM probe links only `libc.so.0` and `libgcc_s.so.1`; it links no vendor video library.
+Implemented on `feat/anyka-sdk-vi-isp` as the low-level `sys::v4l2`/`sys::isp` ABI, pure `isp::config`/`isp::modules`, `isp::start`, `vi::{Vi, ViFrame}`, and `examples/vi_probe.rs`. Host: 140 tests pass; Clippy with `-D warnings`, `cargo fmt --check`, and the ARM release build of `vi_probe` pass. The ARM probe links only `libc.so.0` and `libgcc_s.so.1`; it links no vendor video library.
 
 Bench evidence (`192.168.2.198`, `/data/sensor/isp_gc1084.conf`, sensor `0x1084`, style 0, version `3.05_032401`):
 
 - The camera exposes only `sensor_id` and `reserved_mem_size` in `/sys/ak_info_dump`; `sensor_if` is absent. Directory loading now treats a missing sensor-interface hint as DVP, and the probe loaded `isp_gc1084.conf`.
 - The shipped C oracle (`libplat_vi`, 1280x720) reports `set_channel_attr` and `capture_on` returning 0. Its first usable frame has `main_len = 1,382,400`, `sub_len = 345,600`, `seq_no = 4`, and `ts = 16,565,790 ms`, after three failed/dropped attempts. Raw main frames are planar I420 (Y, then U, then V): decoding them as `yuv420p` yields a coherent image, while decoding as NV12 produces severe color tearing. The design's NV12 belief is wrong for this VI path; the existing H.264 I420 layout matches, subject to the next phase's stride/plane checks.
-- `vi_probe` passed three cycles of ten frames, two separate one-cycle processes, and a monitored twelve-cycle run. Every cycle reported sensor 1280x720, the lengths above, no uniform main frames, distinct consecutive main hashes, strictly increasing sequence and timestamps within the capture session, and `pool.free_bytes() == capacity` (25,165,824) after the `Vi` was dropped. In the monitored run, open fds settled at 6, maps at 19, and VmRSS at 736 kB after warmup. Observed timestamp gaps were 60–200 ms because the probe performs two full-frame scans per frame on ARMv5TE before reading the next frame; that is a probe-processing limit, not a driver timestamp error.
-- The shipped 1280x960 3D-NR reference allocation (2,764,800 bytes), 2,306,048-byte capture slots, 640x480 sub-allocation floor, and four-buffer capture all worked on hardware; no evidence required changing them. Host tests cover warmup drops, zero timestamps, EAGAIN/EINTR retries, outstanding-frame rejection, clone-aware requeue, deferred requeue errors, and single-pool exclusivity.
-- `vendor-daemon` was disabled through the supervisor for the runs and re-enabled afterwards. It restarted with all three sockets, resumed ~15 fps encoding, and `/api/diagnostics` reported `status: healthy`, `degraded_services: []`, and a stream frame age of 28–34 ms.
+- `vi_probe` passed three cycles of five frames and two separate one-cycle processes before the owner guard, then a final two-cycle run of the rebuilt ARM binary after it. Every cycle reported sensor 1280x720, the lengths above, non-uniform main and sub slices with distinct consecutive hashes for both, first usable sequence 4 (three startup drops), strictly increasing sequence and timestamps within the capture session, and `pool.free_bytes() == capacity` (25,165,824) after the `Vi` was dropped. An earlier monitored twelve-cycle run kept open fds at 6, maps at 19, and VmRSS at 736 kB after warmup. Observed timestamp gaps were 60–200 ms because the probe performs full-frame scans on ARMv5TE before reading the next frame; that is a probe-processing limit, not a driver timestamp error.
+- The camera's shipped `libplat_vi.so` allocates the 1280x960 3D-NR reference buffer as `3*w*h` = 3,686,400 bytes (Y 2,457,600, U and V 614,400 each), not the 2,764,800 bytes computed by the repository C source. The SDK and tests now match the shipped binary. Capture slots (2,306,048 bytes), the 640x480 sub-allocation floor, and four USERPTR buffers all worked on hardware. Host tests cover warmup drops, zero timestamps, EAGAIN/EINTR retries, outstanding-frame rejection, clone-aware requeue, deferred requeue errors, process-wide VI ownership, and single-pool exclusivity.
+- Review fixes folded in: `get_frame` releases the session mutex while it waits so frame drops can requeue concurrently; `capture_on` aborts driver queue/stream state on error; failed requeues are retried; V4L2 ioctls retry EINTR; channel configuration is cleared on setup failure; `SensorInitPara` uses a 16-bit count with padding; and `Vi::open` claims a process-wide owner token. The final two-cycle probe passed after these fixes.
+- `vendor-daemon` was disabled through the supervisor for the runs and re-enabled afterwards. It restarted with all three sockets, resumed ~15 fps encoding, and `/api/diagnostics` reported `status: healthy`, `degraded_services: []`, and a stream frame age of 2–34 ms.
 
-Deviations from the plan/design: directory matching checks the MIPI tag over the whole file name; a missing `sensor_if` defaults to DVP; `SensorCfg` exposes `source()`, `sensor_id()`, and `style_id()`; and the actual chroma layout is planar I420, not NV12, so the next phase should prefer the existing I420 backend layout rather than adding an NV12 conversion. The implementation plan remains at `docs/plans/2027-01-01-anyka-sdk-vi-isp.md`; it is not deleted here because repository rule 1 requires explicit written permission for deletion. Retire it once approved.
+Deviations from the plan/design: the 3D-NR allocation matches the shipped binary's `3*w*h` layout rather than the C source's 2.25x formula; directory matching checks the MIPI tag over the whole file name; a missing `sensor_if` defaults to DVP; `SensorCfg` exposes `source()`, `sensor_id()`, and `style_id()`; the parser deliberately requires v3 module lengths of at least the 4-byte header and sensor blocks aligned to 4 bytes, stricter than the vendor's truncation acceptance; and the actual chroma layout is planar I420, not NV12, so the next phase should prefer the existing I420 backend layout rather than adding an NV12 conversion. The implementation plan remains at `docs/plans/2027-01-01-anyka-sdk-vi-isp.md`; it is not deleted here because repository rule 1 requires explicit written permission for deletion. Retire it once approved.
