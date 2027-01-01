@@ -1,0 +1,39 @@
+# Third-party notices
+
+The H.264 implementation in this crate is ported from the Anyka `ak-venc`
+driver in OpenIPC/linux:
+
+  https://github.com/OpenIPC/linux/tree/anyka-ak3918ev300/drivers/media/platform/anyka
+
+Copyright (C) 2026 Alex Zhang <alex@osqdu.org>
+SPDX-License-Identifier: GPL-2.0-or-later
+
+The H.264 register field descriptions were generated from the vendor
+`libakstreamenc` register map by the same project.
+
+The AAC-LC encoder vendors the fixed-point `vo-aacenc` library
+(VisualOn/Stagefright), commit `a277487e051e92e99a532294eed3c673f4d879f2`:
+
+  https://github.com/mstorsjo/vo-aacenc
+
+Copyright 2003-2010 VisualOn, Inc.
+SPDX-License-Identifier: Apache-2.0
+
+The sources are in `third_party/vo-aacenc/` together with the upstream
+`COPYING`, `NOTICE`, and `aacenc/patent_disclaimer.txt`. Only the portable
+fixed-point C sources are compiled, with one local change: a divide-by-zero
+guard in `adjustPeMinMax` (`aacenc/src/adj_thr.c`); the optional ARMv5E assembly is not
+vendored. The upstream patent disclaimer notes that AAC implementations may
+require patent licenses from the relevant patent holders; this notice grants
+no patent rights.
+
+The `rusty_aac` crate, version 2.3.1, is a test-only dependency used to decode
+and inspect encoded frames:
+
+  https://crates.io/crates/rusty_aac
+  https://github.com/Remade-With-Rust/remade_ffmpeg_rs
+
+Copyright Mata Network <https://www.mata.network>
+SPDX-License-Identifier: Apache-2.0
+
+`rusty_aac` is used with its scalar-only build (`default-features = false`).

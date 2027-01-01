@@ -1,10 +1,11 @@
 name: "CodeQL Configuration"
 
-# Exclude paths from analysis (used by Default Setup when under .github/codeql/)
+# Exclude paths from analysis. Passed in by .github/workflows/codeql.yml.
 # Reference: https://docs.github.com/en/code-security/code-scanning/creating-an-advanced-setup-for-code-scanning/customizing-advanced-setup-for-code-scanning#specifying-directories-to-scan
 
 paths-ignore:
   - "cross-compile/anyka_reference/**"
+  - "cross-compile/anyka-sdk/third_party/**"
   - "cross-compile/xiu/**"
   - "toolchain/**"
   - "orig/**"

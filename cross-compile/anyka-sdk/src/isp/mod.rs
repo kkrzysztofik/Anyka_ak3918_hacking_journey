@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Sensor ISP configuration, module setup, and ISP device session.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use thiserror::Error;
+
+pub(crate) use crate::sys::isp::Isp3dNrRef;
+use crate::sys::isp::IspDevice;
+
+pub(crate) mod config;
+pub(crate) mod modules;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModuleBlock {
+    pub(crate) id: u16,
+    pub(crate) bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SensorCfgInner {
+    pub(crate) source: PathBuf,
+    pub(crate) version: u32,
+    pub(crate) sensor_id: u32,
+    pub(crate) style_id: u8,
+    pub(crate) modules: Vec<ModuleBlock>,
+    pub(crate) sensor_regs: Vec<u8>,
+}
+
+/// Parsed sensor ISP configuration loaded from an `isp_*.conf` file.
+///
+/// Clones share the parsed module and register data cheaply so the
+/// configuration can stay alive for the ISP session.
+#[derive(Debug, Clone)]
+pub struct SensorCfg {
+    inner: Arc<SensorCfgInner>,
+}
+
+impl SensorCfg {
+    pub(crate) fn from_parts(
+        source: PathBuf,
+        version: u32,
+        sensor_id: u32,
+        style_id: u8,
+        modules: Vec<ModuleBlock>,
+        sensor_regs: Vec<u8>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(SensorCfgInner {
+                source,
+                version,
+                sensor_id,
+                style_id,
+                modules,
+                sensor_regs,
+            }),
+        }
+    }
+
+    /// Path of the configuration file or directory that was loaded.
+    pub fn source(&self) -> &Path {
+        &self.inner.source
+    }
+
+    /// Sensor ID matched against `/sys/ak_info_dump/sensor_id`.
+    pub fn sensor_id(&self) -> u32 {
+        self.inner.sensor_id
+    }
+
+    /// Raw style ID byte matched against `/etc/jffs2/styleId` (0 if absent).
+    pub fn style_id(&self) -> u8 {
+        self.inner.style_id
+    }
+
+    pub(crate) fn version(&self) -> u32 {
+        self.inner.version
+    }
+
+    pub(crate) fn modules(&self) -> &[ModuleBlock] {
+        &self.inner.modules
+    }
+
+    pub(crate) fn sensor_regs(&self) -> &[u8] {
+        &self.inner.sensor_regs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn modules_mut(&mut self) -> &mut [ModuleBlock] {
+        Arc::get_mut(&mut self.inner)
+            .expect("unique test config")
+            .modules
+            .as_mut_slice()
+    }
+}
+
+/// Errors from loading or matching sensor ISP config and starting the ISP.
+#[derive(Debug, Error)]
+pub enum IspError {
+    /// Configuration file or directory could not be accessed.
+    #[error("ISP config I/O failed for {path}: {source}")]
+    ConfigIo {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    /// Configuration exceeds the 160 KiB limit.
+    #[error("ISP config is {size} bytes; limit is {max}")]
+    ConfigTooLarge { size: usize, max: usize },
+    /// Configuration ended before a header, module, or sensor block.
+    #[error("ISP config is truncated at offset {offset}")]
+    Truncated { offset: usize },
+    /// Header version is neither 3 nor 4.
+    #[error("unsupported ISP config version {0}")]
+    UnsupportedVersion(u32),
+    /// A header timestamp or subfile field is out of range.
+    #[error("invalid ISP config header field {field}: {value}")]
+    InvalidHeaderField { field: &'static str, value: u32 },
+    /// Header sensor or style does not match the camera.
+    #[error(
+        "ISP config sensor/style mismatch: want sensor {want_sensor:#x} style {want_style}, got sensor {got_sensor:#x} style {got_style}"
+    )]
+    SensorMismatch {
+        want_sensor: u32,
+        want_style: u8,
+        got_sensor: u32,
+        got_style: u8,
+    },
+    /// Module ID at the expected position differs from the table.
+    #[error("ISP config module expected {expected} at offset {offset}, found {actual}")]
+    UnexpectedModule {
+        expected: u16,
+        actual: u16,
+        offset: usize,
+    },
+    /// v4 module length differs from the module table.
+    #[error("ISP config module {module_id} has length {actual}, expected {expected}")]
+    ModuleLength {
+        module_id: u16,
+        actual: u16,
+        expected: u16,
+    },
+    /// v3 module length is below the header or above the size limit.
+    #[error("ISP config module {module_id} has invalid length {length}")]
+    InvalidModuleLength { module_id: u16, length: u16 },
+    /// A module write slice falls outside the module data.
+    #[error("ISP config module {module_id} at offset {offset} does not fit")]
+    ModuleOutOfBounds { module_id: u16, offset: usize },
+    /// Module ID is not present in the module table.
+    #[error("unknown ISP module {module_id}")]
+    UnknownModule { module_id: u16 },
+    /// Sensor register block length is invalid.
+    #[error("ISP sensor block at offset {offset} has invalid length {length}")]
+    InvalidSensorBlock { length: usize, offset: usize },
+    /// No day-mode (subfile id 0) configuration was found.
+    #[error("ISP config has no day-mode subfile")]
+    MissingDaySubfile,
+    /// The file contains fewer than two subfiles.
+    #[error("ISP config has fewer than two subfiles ({count})")]
+    TooFewSubfiles { count: usize },
+    /// Declared subfile length is smaller than the parsed contents.
+    #[error(
+        "ISP config subfile at offset {offset} declares length {declared}, but its contents need {minimum}"
+    )]
+    InvalidSubfileLength {
+        offset: usize,
+        declared: usize,
+        minimum: usize,
+    },
+    /// No suitable configuration file was found in the directory.
+    #[error("no matching ISP config file in {0}")]
+    NoMatchingConfig(PathBuf),
+    /// `/dev/isp_char` could not be opened.
+    #[error("ISP device open failed for {path}: {source}")]
+    DeviceOpen {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    /// An ISP device ioctl failed.
+    #[error("ISP ioctl {operation} failed: {source}")]
+    Ioctl {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Non-fatal ISP module write failure recorded during startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IspDiagnostic {
+    /// Module whose write failed.
+    pub module_id: u16,
+    /// Vendor ISP ioctl command that failed.
+    pub command: u32,
+    /// OS errno returned by the failed ioctl.
+    pub errno: i32,
+}
+
+pub(crate) trait IspPort: Send {
+    fn write_module(&mut self, command: u32, payload: &[u8]) -> io::Result<()>;
+    fn load_sensor(&mut self, registers: &[u8]) -> io::Result<()>;
+    fn set_3d_nr_ref(&mut self, attr: &Isp3dNrRef) -> io::Result<()>;
+}
+
+impl IspPort for IspDevice {
+    fn write_module(&mut self, command: u32, payload: &[u8]) -> io::Result<()> {
+        IspDevice::write_module(self, command, payload)
+    }
+
+    fn load_sensor(&mut self, registers: &[u8]) -> io::Result<()> {
+        IspDevice::load_sensor(self, registers)
+    }
+
+    fn set_3d_nr_ref(&mut self, attr: &Isp3dNrRef) -> io::Result<()> {
+        IspDevice::set_3d_nr_ref(self, attr)
+    }
+}
+
+pub(crate) struct IspSession {
+    port: Box<dyn IspPort>,
+    _cfg: SensorCfg,
+}
+
+impl IspSession {
+    pub(crate) fn open(cfg: &SensorCfg) -> Result<(Self, Vec<IspDiagnostic>), IspError> {
+        let device = IspDevice::open().map_err(|source| IspError::DeviceOpen {
+            path: PathBuf::from("/dev/isp_char"),
+            source,
+        })?;
+        start(cfg, Box::new(device))
+    }
+
+    pub(crate) fn set_3d_nr_ref(&mut self, attr: &Isp3dNrRef) -> Result<(), IspError> {
+        self.port
+            .set_3d_nr_ref(attr)
+            .map_err(|source| IspError::Ioctl {
+                operation: "AK_ISP_SET_3D_NR_REF",
+                source,
+            })
+    }
+}
+
+pub(crate) fn start(
+    cfg: &SensorCfg,
+    mut port: Box<dyn IspPort>,
+) -> Result<(IspSession, Vec<IspDiagnostic>), IspError> {
+    let mut diagnostics = Vec::new();
+    for module in cfg.modules() {
+        let summary = modules::spec(module.id).ok_or(IspError::UnknownModule {
+            module_id: module.id,
+        })?;
+        let normalized =
+            modules::normalize_module(module.id, &module.bytes, cfg.version(), summary)?;
+        for write in summary.writes {
+            let begin = usize::from(write.offset);
+            let end =
+                begin
+                    .checked_add(usize::from(write.len))
+                    .ok_or(IspError::ModuleOutOfBounds {
+                        module_id: module.id,
+                        offset: begin,
+                    })?;
+            let payload = normalized
+                .get(begin..end)
+                .ok_or(IspError::ModuleOutOfBounds {
+                    module_id: module.id,
+                    offset: begin,
+                })?;
+            if let Err(error) = port.write_module(write.command, payload) {
+                diagnostics.push(IspDiagnostic {
+                    module_id: module.id,
+                    command: write.command,
+                    errno: error.raw_os_error().unwrap_or(0),
+                });
+            }
+        }
+    }
+    port.load_sensor(cfg.sensor_regs())
+        .map_err(|source| IspError::Ioctl {
+            operation: "AK_ISP_INIT_SENSOR_DEV",
+            source,
+        })?;
+    Ok((
+        IspSession {
+            port,
+            _cfg: cfg.clone(),
+        },
+        diagnostics,
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_cfg(version: u32) -> SensorCfg {
+    let modules = modules::MODULE_SPECS
+        .iter()
+        .map(|summary| {
+            let mut bytes = vec![(summary.id as u8).wrapping_add(1); usize::from(summary.len)];
+            bytes[0..2].copy_from_slice(&summary.id.to_le_bytes());
+            bytes[2..4].copy_from_slice(&summary.len.to_le_bytes());
+            ModuleBlock {
+                id: summary.id,
+                bytes,
+            }
+        })
+        .collect();
+    SensorCfg::from_parts(
+        PathBuf::from("/test/isp.conf"),
+        version,
+        0x1084,
+        0,
+        modules,
+        vec![0x11; 32],
+    )
+}
+
+#[cfg(test)]
+mod tests;
