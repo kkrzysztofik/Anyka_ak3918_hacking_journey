@@ -77,3 +77,20 @@ fn test_ion_alignment_and_ioctl_encoding() {
         )
     );
 }
+
+fn assert_send_sync<T: Send + Sync>() {}
+
+#[test]
+fn test_ion_buffer_is_send_and_sync() {
+    assert_send_sync::<IonBuffer>();
+}
+
+#[test]
+fn test_ion_pool_claim_is_exclusive_and_released() {
+    let claim = claim_pool().expect("first claim");
+    assert!(matches!(claim_pool(), Err(IonError::PoolAlreadyClaimed)));
+    assert!(matches!(IonPool::new(), Err(IonError::PoolAlreadyClaimed)));
+    drop(claim);
+    let claim = claim_pool().expect("claim released after drop");
+    drop(claim);
+}
