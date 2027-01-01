@@ -384,7 +384,7 @@ fn coded_size(video: &EncoderConfig) -> (u32, u32) {
     }
 }
 
-fn validate_video(video: &EncoderConfig) -> Result<(), EncoderError> {
+pub(crate) fn validate_video(video: &EncoderConfig) -> Result<(), EncoderError> {
     if video.width == 0 || video.height == 0 {
         return Err(EncoderError::InvalidConfig);
     }

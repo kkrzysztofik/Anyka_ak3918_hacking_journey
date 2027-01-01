@@ -146,6 +146,11 @@ fn test_h264_geometry_and_frame_store_sizes_match_reference() {
 }
 
 #[test]
+fn test_input_bytes_returns_zero_on_arithmetic_overflow() {
+    assert_eq!(input_bytes(u32::MAX - 1, u32::MAX - 1), 0);
+}
+
+#[test]
 fn test_h264_frame_stores_apply_and_advance() {
     let mut frames = FrameStores::new(0x1000_0000, 1280, 720).expect("frames");
     assert_eq!(frames.luma, 921_600);

@@ -200,9 +200,22 @@ the UIO IRQ path.
 
 The remaining work is validation and integration: verify GOP and rate-control
 behavior against the vendor library, measure per-frame encode time (`venc_probe`
-prints it; the status poll sleeps between reads, so timer granularity counts), feed Anyka VI frames instead of synthetic YUV, validate
-main/sub concurrency, and replace the daemon's `libakstreamenc` calls. The
-`libakstreamenc` FFI wrapper remains the fallback until those checks pass.
+prints it; the status poll sleeps between reads, so timer granularity counts), and
+replace the daemon's `libakstreamenc` calls. The `libakstreamenc` FFI wrapper
+remains the fallback until those checks pass.
+
+The probe also has a camera mode that feeds the VI capture path through the
+`VencService`: `venc_probe --vi <sensor-config> <output-prefix> [cycles] [frames]`.
+It captures 1280x720 main and 640x360 sub, writes `<prefix>-main.h264` and
+`<prefix>-sub.h264`, exercises `request_intra`, a valid `reconfigure`, and a
+rejected `reconfigure`, and fails the run on any dropped input or ION leak.
+On 2027-01-02 three cycles of 75 frames per channel on the bench camera
+produced two files that both decoded as 225 Constrained Baseline frames at
+25 fps, with zero input drops and the ION pool restored after every cycle.
+Main keyframes appeared at frames 1 and 6 (the forced intra), then every
+12 frames after the GOP/bitrate reconfigure; sub kept its 50-frame GOP. The
+main payload rate was 1.56 Mbps against the 1.5 Mbps target and sub 0.50 Mbps
+against 500 kbps. Both workers reported `SCHED_RR` policy 2, rt_priority 90.
 
 ## `libakaudiocodec` — the large, separable audio pack
 

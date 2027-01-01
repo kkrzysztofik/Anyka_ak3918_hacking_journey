@@ -769,6 +769,18 @@ impl Vi {
         Ok(Resolution { width, height })
     }
 
+    /// Returns the configured normalized main and sub channel resolutions.
+    ///
+    /// Requires a successful [`Vi::set_channel_attr`] call; returns
+    /// [`ViError::NotConfigured`] before configuration or after a failed
+    /// reconfiguration.
+    pub(crate) fn channel_geometry(&self) -> Result<(Resolution, Resolution), ViError> {
+        let mut state = self.lock()?;
+        state.begin_call()?;
+        let attr = state.attr.ok_or(ViError::NotConfigured)?;
+        Ok((attr.main, attr.sub))
+    }
+
     /// Normalizes and applies crop and main/sub channel geometry.
     ///
     /// Widths align to 32 pixels and heights to 8; bounds are validated against

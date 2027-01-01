@@ -699,6 +699,26 @@ fn test_sensor_resolution_returns_cropcap_bounds_and_rejects_zero() {
 }
 
 #[test]
+fn test_channel_geometry_returns_configured_main_and_sub_resolutions() {
+    let (mut vi, _video_state, _allocator_state, _isp_state) = open_session();
+    assert!(matches!(vi.channel_geometry(), Err(ViError::NotConfigured)));
+    vi.set_channel_attr(live_attr()).expect("configure VI");
+    assert_eq!(
+        vi.channel_geometry().expect("channel geometry"),
+        (
+            Resolution {
+                width: 1280,
+                height: 720,
+            },
+            Resolution {
+                width: 640,
+                height: 360,
+            },
+        )
+    );
+}
+
+#[test]
 fn test_set_channel_attr_configures_v4l2_and_3dnr_once() {
     let (mut vi, video_state, allocator_state, isp_state) = open_session();
     assert!(vi.isp_diagnostics().is_empty());
@@ -1164,6 +1184,24 @@ fn assert_send_sync<T: Send + Sync>() {}
 #[test]
 fn test_vi_frame_is_send_and_sync() {
     assert_send_sync::<ViFrame>();
+}
+
+#[test]
+fn test_vi_frame_physical_addresses_follow_main_sub_offsets() {
+    let (mut vi, _video_state, _allocator_state, _isp_state) = configured_session();
+    vi.capture_on().expect("capture on");
+    let frame = vi.get_frame(Duration::from_secs(1)).expect("frame");
+    let main = frame.phys_at(0).expect("main physical address");
+    let sub = frame
+        .phys_at(frame.main_len())
+        .expect("sub physical address");
+    assert_ne!(main, 0);
+    assert_eq!(
+        sub,
+        main.checked_add(u32::try_from(frame.main_len()).expect("main len fits"))
+            .expect("sub address fits")
+    );
+    assert!(frame.phys_at(usize::MAX).is_none());
 }
 
 #[test]
