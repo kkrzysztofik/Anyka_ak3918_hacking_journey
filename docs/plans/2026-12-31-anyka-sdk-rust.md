@@ -185,8 +185,10 @@ needs `libmpi_osd` or the `libplat_ipcsrv` registration.
   (streaming, 16-bit interleaved PCM, raw AAC access units or 7-byte ADTS
   frames, vendor default bitrates). The 2027-01-01 camera measurement (7.86 s
   for 8 s of 8 kHz mono, 7.52 s for 4 s of 16 kHz mono, 8.72 s for 1 s of
-  48 kHz stereo) keeps `libakaudiocodec` FFI as the AAC path until a faster
-  encoder is available.
+  48 kHz stereo) keeps `libakaudiocodec` FFI as the AAC path for now. Replace
+  the inner encoder with public fixed-point `vo-aacenc` (Apache-2.0), which
+  measured 0.20-0.30 s for the same clips in a camera benchmark, then validate
+  quality against the vendor stream.
 - Use the daemon's no-resample audio path: shipped AI/AO open the filter only
   when resampling is enabled, and the daemon disables it. Equal-rate PCM is a
   pass-through; do not port `libakaudiofilter`. A later feature that enables

@@ -44,7 +44,7 @@ and the reachable libraries gives a different picture:
 | `libplat_ao` | V1.2.02 | platform V1.2.02 matches | speaker PCM playback | port |
 | `libmpi_aenc` | V2.2.12 | platform V1.1.09; UVC V2.1.03 | AAC encode stream wrapper | port wrapper; use the pure-Rust AAC-LC encoder |
 | `libakstreamenc` | V1.10.07 | no source; UVC header V1.9.18 | hardware H.264/JPEG encoder + bitstream | replace with public Hantro 8290 stack; FFI fallback |
-| `libakaudiocodec` | V1.16.00 | no source; UVC header V1.15.00 | audio codec pack | pure-Rust AAC-LC prototype is too slow on ARMv5TE; FFI remains the AAC path |
+| `libakaudiocodec` | V1.16.00 | no source; UVC header V1.15.00 | audio codec pack | pure-Rust AAC-LC prototype is too slow on ARMv5TE; public fixed-point `vo-aacenc` benchmarked ~36x faster and is the replacement path; FFI remains until integrated |
 | `libplat_ipcsrv` | — | platform | SDK diagnostic command server | drop; daemon never starts a server |
 | `libakaudiofilter` | V1.13.09 | no source | AEC/NR/AGC/resampler/ASLC/EQ | drop; shipped AI opens it only when resampling is enabled, which the daemon disables |
 

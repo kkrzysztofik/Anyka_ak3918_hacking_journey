@@ -308,9 +308,27 @@ still running) ran `aac_probe`:
 
 The 8 kHz mono and 48 kHz stereo files decoded cleanly as AAC-LC, but the
 encoder is not viable for real-time use at 16 kHz or higher and is borderline
-at the daemon's 8 kHz setting. Keep `libakaudiocodec` FFI as the AAC path; a
-pure-Rust replacement needs a faster fixed-point encoder before cutover.
-Streaming also adds a two-frame lookahead (256 ms at 8 kHz).
+at the daemon's 8 kHz setting. Streaming also adds a two-frame lookahead
+(256 ms at 8 kHz).
+
+**Public fixed-point alternative.** `vo-aacenc` (VisualOn/Stagefright, the
+public Apache-2.0 encoder at <https://github.com/mstorsjo/vo-aacenc>,
+commit `a277487e051e92e99a532294eed3c673f4d879f2`) uses fixed-point arithmetic
+and has ARMv5E code paths. It builds for the camera with the existing toolchain
+and was benchmarked on `.198` on the same sine inputs:
+
+| Input | ARMv5E asm build | Portable C build |
+|---|---:|---:|
+| 8 kHz mono, 8 s | 0.22 s wall / 0.12 s CPU | 0.26 s wall / 0.17 s CPU |
+| 16 kHz mono, 4 s | 0.17 s wall / 0.11 s CPU | 0.20 s wall / 0.14 s CPU |
+| 48 kHz stereo, 1 s | 0.24 s wall / 0.17 s CPU | 0.30 s wall / 0.18 s CPU |
+
+All outputs decode as AAC-LC with `ffprobe`/`ffmpeg`. That is ~36x faster than
+the soft-float Rust encoder at 8 kHz and has a huge real-time margin at every
+rate. The ARMv5E assembly build emits GNU assembler register-conflict warnings;
+the portable C fixed-point build is only slightly slower and warning-free. Use
+`vo-aacenc` as the AAC encoder, with `libakaudiocodec` FFI as the fallback until
+the integrated output is quality-validated against the vendor stream.
 
 The repository's `libakaudiocodec.a` archive has per-codec object files and
 shows the AAC encoder object split, but the archive's `aacenc.o` sizes are not

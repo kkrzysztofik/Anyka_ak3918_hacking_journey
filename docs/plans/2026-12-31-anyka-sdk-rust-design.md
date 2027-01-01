@@ -1,7 +1,7 @@
 # Anyka SDK Rust replacement — design
 
 Date: 2026-12-31
-Status: accepted; H.264 validated on hardware, AAC pure-Rust prototype fails real-time at 16 kHz+, daemon integration in progress
+Status: accepted; H.264 validated on hardware, AAC pure-Rust prototype too slow, public fixed-point vo-aacenc benchmarked and recommended, daemon integration in progress
 Reference: `docs/reference/anyka-sdk-inventory.md`
 Deep dive: `docs/reference/anyka-codec-deep-dive.md`
 
@@ -236,9 +236,11 @@ accounting cannot disagree.
 1. Adopt the public Hantro 8290 stack for H.264 by porting the GPL
    `ak-venc` H.264/rate-control/register code to Rust and driving it through
    UIO/ION. `libxmvenc` is a reference; `libakstreamenc` FFI is the fallback.
-2. Keep `libakaudiocodec` FFI as the AAC path. The pure-Rust `rusty_aac` 2.3.1
-   prototype is retained but needs a faster encoder before replacing it: on
-   ARMv5TE it measured 7.86 s wall for 8 s of 8 kHz mono, 7.52 s for 4 s of
-   16 kHz mono, and 8.72 s for 1 s of 48 kHz stereo.
+2. Keep `libakaudiocodec` FFI as the AAC path until the public fixed-point
+   `vo-aacenc` (Apache-2.0, VisualOn/Stagefright) is integrated and quality
+   validated. The pure-Rust `rusty_aac` 2.3.1 prototype measured 7.86 s wall
+   for 8 s of 8 kHz mono, 7.52 s for 4 s of 16 kHz mono, and 8.72 s for 1 s of
+   48 kHz stereo on ARMv5TE; the `vo-aacenc` fixed-point C build measured
+   0.20-0.30 s for the same clips and is the recommended replacement.
 3. Keep `vendor-daemon` as a separate process and preserve its IPC ABI through
    the port, rather than folding it into `onvif-rust` now.
