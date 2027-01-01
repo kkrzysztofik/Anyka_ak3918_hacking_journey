@@ -254,3 +254,66 @@ checks) do not leak or wedge, and `vendor-daemon` recovers afterwards.
 - Removing the copy from Hantro's output buffer to `EncodedFrame`.
 - OSD and audio paths.
 
+## Implementation outcome
+
+Implemented and validated on 2027-01-01; commits `f3ee772b` through the
+final commit on `feat/anyka-sdk-venc-service`.
+
+- Zero-copy bridge: `ViFrame::phys_at` computes the main/sub physical slice
+  address with a checked offset, and `HantroInput` feeds
+  `HantroDevice::encode_input` without copying the captured image.
+- Service: `venc::service` provides `VencService`, `VencStream`, `EncoderSpec`,
+  `EncodedFrame`, and `VencError`, with one capture worker, one encode worker,
+  bounded per-encoder input (2) and output (4) queues, drop accounting,
+  round-robin dispatch, synchronous controls, fatal-error propagation, and
+  clean `stop`/`Drop` ordering.
+- Threads: `sys::thread` names the workers, requests the vendor 200 KiB stack,
+  and applies best-effort SCHED_RR priority 90.
+- Probe: `venc_probe` preserves synthetic mode and adds camera mode plus
+  repeated cycles, per-cycle ION baseline checks, and control coverage.
+
+### Validation evidence
+
+Host: 178 `anyka-sdk` tests pass (20 service tests), Clippy `-D warnings`, fmt
+check, rustdoc `-D warnings`, and the ARM release build of the library,
+`venc_probe`, and `vi_probe`.
+
+Final camera run (bench camera `192.168.2.198`, `vendor-daemon` disabled via
+`/tmp/supctl` and restored afterward): `venc_probe --vi /data/sensor
+/tmp/venc_final 3 75` exited 0; a separate 1-cycle 12-frame check also exited
+0. Each cycle produced 75 main and 75 sub frames with 6/2 intra frames, 0
+drops, and ION free=25,165,824 bytes (equal to capacity and baseline).
+`request_intra` was satisfied at main frame 19 each cycle; a valid reconfigure
+to 1,500,000 bps and GOP 12 was accepted; an invalid `fps_num=0` reconfigure
+was rejected without stopping the stream. Both downloaded files decoded with
+ffmpeg (RC 0), 225 frames each, Constrained Baseline, 1280x720 and 640x360 at
+25 fps. Main keyframes were at relative frames 1, 19, 31, 43, 55, 67 per
+cycle (18 total) with 1.517 Mbps payload; sub keyframes were at 1 and 51 (6
+total) with 0.499 Mbps. fd=9, maps=28, and VmRSS=904 kB were steady after
+warmup. After restore, `vendor-daemon` and `onvif-rust` were running, frame
+sockets existed, and diagnostics reported `status=healthy`, no degraded
+services, frame age 35 ms.
+
+### Deviations and review follow-ups
+
+- Real `ViSource`, `HantroBackend`, and public `VencService::start` were wired
+  during the service-core task rather than the later wiring task; the later
+  task added `sys::thread` settings and host assertions.
+- Camera mode requires at least 12 frames and appends all cycles to the same
+  `<prefix>-main.h264`/`<prefix>-sub.h264` files; defaults are 1 cycle and 50
+  frames. Synthetic mode `venc_probe [output.h264] [frames]` is unchanged.
+- `VencError` carries defensive variants beyond the API sketch:
+  `UnknownEncoder`, `MissingFrameAddress`, `LockPoisoned`, and
+  `OutputTooLarge`.
+- The fresh branch review found no Critical issues. Both Important findings
+  are fixed: `BufferFull` retries the same frame up to four attempts before
+  becoming fatal, and a panic guard in both workers records a fatal
+  `WorkerPanicked`, wakes all consumers, and is still returned by `stop`.
+  Follow-ups also made truncated backend output an error, coalesced pending
+  `request_intra` messages, documented the drop-on-spawn source contract and
+  poisoned-lock fallback, and added tests for capture errors, output resume,
+  worker panics, BufferFull retries, and controls after stop.
+- The implementation plan `docs/plans/2027-01-01-anyka-sdk-venc-service.md`
+  remains in place: repository rule 1 requires explicit written permission to
+  delete a file. It is pending retirement.
+
