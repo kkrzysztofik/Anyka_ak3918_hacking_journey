@@ -7,11 +7,22 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub(crate) mod modules;
+pub(crate) mod config;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ModuleBlock {
     pub(crate) id: u16,
     pub(crate) bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SensorCfg {
+    pub(crate) source: PathBuf,
+    pub(crate) version: u32,
+    pub(crate) sensor_id: u32,
+    pub(crate) style_id: u8,
+    pub(crate) modules: Vec<ModuleBlock>,
+    pub(crate) sensor_regs: Vec<u8>,
 }
 
 #[derive(Debug, Error)]
