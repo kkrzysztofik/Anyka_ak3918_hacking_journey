@@ -423,6 +423,7 @@ U and V `w*h/2` each. For 1280x960 that is 3,686,400 bytes total: Y =
 These excerpts were produced with the matching toolchain's
 `arm-unknown-linux-uclibcgnueabi-objdump -d --no-show-raw-insn` against that
 library. Other `libplat_vi.so` copies may differ; verify the md5 first.
+
 Rust can preserve the zero-copy shape: hold four pmem-backed USERPTR buffers,
 expose borrowed frame descriptors, and release the V4L2 buffer when the last
 encoder drops its view. The first port should not introduce per-frame pixel

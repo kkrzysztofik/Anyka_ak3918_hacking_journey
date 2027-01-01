@@ -598,7 +598,9 @@ impl CaptureState {
             Err(error) => return Err(error),
         };
         if let Err(error) = self.validate_buffer(&buffer) {
-            if let Ok(slot) = usize::try_from(buffer.index) {
+            if let Ok(slot) = usize::try_from(buffer.index)
+                && self.slots.get(slot).copied() != Some(SlotState::Leased)
+            {
                 self.note_lost_slot(slot);
             }
             return Err(error);

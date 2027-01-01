@@ -152,7 +152,7 @@ fn read_style_id() -> Result<u8, IspError> {
     }
 }
 
-// The vendor (isp_cfg_file.c:443-452) reads one raw byte with fread; the
+// The vendor (isp_cfg_file.c:443-453) reads one raw byte with fread; the
 // styleId file is binary, not decimal text.
 fn parse_style_id(bytes: &[u8]) -> u8 {
     bytes.first().copied().unwrap_or(0)

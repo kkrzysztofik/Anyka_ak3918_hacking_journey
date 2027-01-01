@@ -1125,3 +1125,44 @@ fn test_userptr_address_overflow_is_rejected() {
         ));
     }
 }
+#[test]
+fn test_validate_failure_does_not_park_a_leased_slot() {
+    let (mut vi, video_state, _allocator_state, _isp_state) = configured_session();
+    vi.capture_on().expect("capture on");
+    let frame = vi.get_frame(Duration::from_secs(1)).expect("leased frame");
+    video_state.lock().expect("video").clear_calls();
+    // Slot 3 holds the leased frame; a bogus dequeued index for it must not
+    // schedule a requeue while the lease is still alive.
+    video_state
+        .lock()
+        .expect("video")
+        .queued
+        .push_front((3, 0, 0));
+    match vi.get_frame(Duration::from_secs(1)) {
+        Err(ViError::UnexpectedBuffer { index: 3 }) => {}
+        Err(other) => panic!("unexpected error: {other:?}"),
+        Ok(_) => panic!("buffer for a leased slot was accepted"),
+    }
+    drop(frame);
+    assert_eq!(
+        video_state
+            .lock()
+            .expect("video")
+            .queue_calls
+            .iter()
+            .filter(|(slot, _, _)| *slot == 3)
+            .count(),
+        1
+    );
+    vi.capture_off().expect("capture off");
+    assert_eq!(
+        video_state
+            .lock()
+            .expect("video")
+            .queue_calls
+            .iter()
+            .filter(|(slot, _, _)| *slot == 3)
+            .count(),
+        1
+    );
+}
