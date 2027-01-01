@@ -15,6 +15,7 @@ fn test_isp_device_layout_and_commands_match_arm_headers() {
     assert_eq!(AK_ISP_INIT_SENSOR_DEV, 0x4004_4969);
     assert_eq!(size_of::<SensorInitPara>(), 8);
     assert_eq!(offset_of!(SensorInitPara, num), 0);
+    assert_eq!(offset_of!(SensorInitPara, _pad), 2);
     assert_eq!(offset_of!(SensorInitPara, reg_info), 4);
 }
 

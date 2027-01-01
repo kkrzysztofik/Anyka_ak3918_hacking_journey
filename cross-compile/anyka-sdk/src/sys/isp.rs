@@ -29,7 +29,8 @@ pub(crate) struct Isp3dNrRef {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct SensorInitPara {
-    num: u32,
+    num: u16,
+    _pad: u16,
     reg_info: u32,
 }
 
@@ -80,8 +81,15 @@ impl IspDevice {
                 "sensor register pointer does not fit in 32 bits",
             )
         })?;
+        let num = u16::try_from(registers.len() / 4).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sensor register count exceeds 65535",
+            )
+        })?;
         let mut params = SensorInitPara {
-            num: (registers.len() / 4) as u32,
+            num,
+            _pad: 0,
             reg_info: pointer,
         };
         self.ioctl_raw(

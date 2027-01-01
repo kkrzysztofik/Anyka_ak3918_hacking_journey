@@ -1,4 +1,5 @@
 use super::*;
+use std::io;
 use std::mem::{offset_of, size_of};
 use std::path::Path;
 
@@ -61,4 +62,14 @@ fn test_v4l2_open_reports_path() {
         Err(other) => panic!("unexpected error: {other:?}"),
         Ok(_) => panic!("open unexpectedly succeeded"),
     }
+}
+
+#[test]
+fn test_v4l2_ioctl_retry_predicate_only_accepts_eintr() {
+    assert!(should_retry_ioctl(&io::Error::from_raw_os_error(
+        libc::EINTR
+    )));
+    assert!(!should_retry_ioctl(&io::Error::from_raw_os_error(
+        libc::EINVAL
+    )));
 }

@@ -3,6 +3,7 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -99,6 +100,8 @@ pub enum ViError {
     BufferTooSmall { needed: usize, actual: usize },
     #[error("internal lock is poisoned")]
     LockPoisoned,
+    #[error("a VI capture session is already open in this process")]
+    AlreadyOpen,
 }
 
 impl From<V4l2Error> for ViError {
@@ -249,8 +252,11 @@ pub(crate) struct ThreeDnrLayout {
 
 pub(crate) fn three_d_nr_layout() -> ThreeDnrLayout {
     let pixels = THREE_D_NR_WIDTH * THREE_D_NR_HEIGHT;
-    let y_len = pixels * 3 / 2;
-    let chroma_len = pixels / 4 * 3 / 2;
+    // Shipped libplat_vi.so isp_3D_NR_create allocates 3*w*h with a 2*w*h Y
+    // plane and w*h/2 U and V planes; the repository C source is a smaller
+    // variant. Match the binary the camera actually runs.
+    let y_len = pixels * 2;
+    let chroma_len = pixels / 2;
     let u_offset = y_len;
     let v_offset = u_offset + chroma_len;
     ThreeDnrLayout {
@@ -290,6 +296,8 @@ const NUM_SLOTS: usize = 4;
 const WARMUP_ON_STREAMON: usize = 4;
 const WARMUP_IN_GET: u8 = 3;
 const CAPTURE_ON_WARMUP_TIMEOUT: Duration = Duration::from_secs(2);
+const POLL_SLICE: Duration = Duration::from_millis(5);
+const POLL_SLEEP: Duration = Duration::from_millis(1);
 
 pub(crate) trait VideoPort: Send {
     fn querycap(&mut self) -> Result<u32, ViError>;
@@ -419,6 +427,8 @@ struct CaptureState {
     leased_count: usize,
     three_d_nr: Option<Arc<dyn DmaBuffer>>,
     deferred_error: Option<ViError>,
+    pending_requeue: Vec<usize>,
+    _owner: Option<ViOwner>,
 }
 
 impl CaptureState {
@@ -427,6 +437,19 @@ impl CaptureState {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    fn begin_call(&mut self) -> Result<(), ViError> {
+        self.take_deferred_error()?;
+        self.retry_pending_requeue()
+    }
+
+    fn retry_pending_requeue(&mut self) -> Result<(), ViError> {
+        while let Some(&slot) = self.pending_requeue.last() {
+            self.queue_slot(slot)?;
+            self.pending_requeue.pop();
+        }
+        Ok(())
     }
 
     fn ensure_buffers(&mut self) -> Result<(), ViError> {
@@ -510,7 +533,15 @@ impl CaptureState {
         if buffer.userptr != expected_userptr {
             return Err(ViError::UnexpectedBuffer { index });
         }
-        self.video.queue_buffer(index, expected_userptr, length)?;
+        if let Err(error) = self.video.queue_buffer(index, expected_userptr, length) {
+            if let Some(state) = self.slots.get_mut(slot) {
+                *state = SlotState::Idle;
+            }
+            if !self.pending_requeue.contains(&slot) {
+                self.pending_requeue.push(slot);
+            }
+            return Err(error);
+        }
         if let Some(state) = self.slots.get_mut(slot) {
             *state = SlotState::Queued;
         }
@@ -528,32 +559,40 @@ impl CaptureState {
                 return Err(ViError::Timeout(timeout));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let ready = match self.video.poll_readable(remaining) {
-                Ok(ready) => ready,
-                Err(error) if is_retryable(&error) => continue,
-                Err(error) => return Err(error),
-            };
-            if !ready {
-                continue;
+            if let Some(buffer) = self.poll_and_dequeue(remaining)? {
+                if count_sequence {
+                    self.next_sequence = self.next_sequence.wrapping_add(1);
+                }
+                return Ok(buffer);
             }
-            let buffer = match self.video.dequeue_buffer() {
-                Ok(buffer) => buffer,
-                Err(error) if is_retryable(&error) => continue,
-                Err(error) => return Err(error),
-            };
-            self.validate_buffer(&buffer)?;
-            if count_sequence {
-                self.next_sequence = self.next_sequence.wrapping_add(1);
-            }
-            return Ok(buffer);
         }
+    }
+
+    fn poll_and_dequeue(&mut self, timeout: Duration) -> Result<Option<V4l2Buffer>, ViError> {
+        let ready = match self.video.poll_readable(timeout) {
+            Ok(ready) => ready,
+            Err(error) if is_retryable(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !ready {
+            return Ok(None);
+        }
+        let buffer = match self.video.dequeue_buffer() {
+            Ok(buffer) => buffer,
+            Err(error) if is_retryable(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        self.validate_buffer(&buffer)?;
+        Ok(Some(buffer))
     }
 
     fn abort_capture(&mut self) {
         let _ = self.video.stream_off();
+        let _ = self.video.request_buffers(0);
         self.active = false;
         self.drop_remaining = 0;
         self.slots = [SlotState::Idle; NUM_SLOTS];
+        self.pending_requeue.clear();
     }
 
     fn finalize_close(&mut self) {
@@ -563,11 +602,29 @@ impl CaptureState {
         }
         self.drop_remaining = 0;
         self.slots = [SlotState::Idle; NUM_SLOTS];
+        self.pending_requeue.clear();
     }
 }
 
 struct ViShared {
     state: Mutex<CaptureState>,
+}
+
+static VI_OWNER: AtomicBool = AtomicBool::new(false);
+
+struct ViOwner;
+
+impl Drop for ViOwner {
+    fn drop(&mut self) {
+        VI_OWNER.store(false, Ordering::Release);
+    }
+}
+
+fn claim_vi_owner() -> Result<ViOwner, ViError> {
+    VI_OWNER
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .map(|_| ViOwner)
+        .map_err(|_| ViError::AlreadyOpen)
 }
 
 impl ViShared {
@@ -582,10 +639,19 @@ impl ViShared {
             }
             return;
         }
-        if state.active
-            && let Err(error) = state.queue_slot(slot)
-        {
-            state.deferred_error = Some(error);
+        if state.active {
+            match state.queue_slot(slot) {
+                Ok(()) => {}
+                Err(error) => {
+                    if let Some(slot_state) = state.slots.get_mut(slot) {
+                        *slot_state = SlotState::Idle;
+                    }
+                    if !state.pending_requeue.contains(&slot) {
+                        state.pending_requeue.push(slot);
+                    }
+                    state.deferred_error = Some(error);
+                }
+            }
         }
     }
 }
@@ -598,18 +664,25 @@ pub struct Vi {
 
 impl Vi {
     pub fn open(cfg: &SensorCfg, pool: IonPool) -> Result<Self, ViError> {
+        let owner = claim_vi_owner()?;
         let (isp, diagnostics) = IspSession::open(cfg)?;
         let device = V4l2Device::open()?;
         let mut video: Box<dyn VideoPort> = Box::new(device);
         let capabilities = video.querycap()?;
         validate_capabilities(capabilities)?;
         let allocator: Arc<dyn BufferAllocator> = Arc::new(IonAllocator::new(pool));
-        Ok(Self::from_ready(video, isp, allocator, diagnostics))
+        Ok(Self::from_ready(
+            video,
+            isp,
+            allocator,
+            diagnostics,
+            Some(owner),
+        ))
     }
 
     pub fn sensor_resolution(&self) -> Result<Resolution, ViError> {
         let mut state = self.lock()?;
-        state.take_deferred_error()?;
+        state.begin_call()?;
         let (width, height) = state.video.cropcap_bounds()?;
         if width == 0 || height == 0 {
             return Err(ViError::InvalidSensorResolution { width, height });
@@ -619,7 +692,7 @@ impl Vi {
 
     pub fn set_channel_attr(&mut self, attr: ChannelAttr) -> Result<(), ViError> {
         let mut state = self.lock()?;
-        state.take_deferred_error()?;
+        state.begin_call()?;
         if state.active {
             return Err(ViError::CaptureActive);
         }
@@ -635,6 +708,8 @@ impl Vi {
             height: sensor_height,
         };
         let normalized = attr.normalize(sensor)?;
+        state.attr = None;
+        state.layout = None;
         if state.three_d_nr.is_none() {
             let layout = three_d_nr_layout();
             let buffer = state.allocator.alloc(layout.bytes)?;
@@ -662,7 +737,7 @@ impl Vi {
 
     pub fn capture_on(&mut self) -> Result<(), ViError> {
         let mut state = self.lock()?;
-        state.take_deferred_error()?;
+        state.begin_call()?;
         if state.active {
             return Ok(());
         }
@@ -670,19 +745,25 @@ impl Vi {
             return Err(ViError::NotConfigured);
         }
         state.ensure_buffers()?;
-        state.video.request_buffers(NUM_SLOTS as u32)?;
+        if let Err(error) = state.video.request_buffers(NUM_SLOTS as u32) {
+            state.abort_capture();
+            return Err(error);
+        }
         for slot in 0..NUM_SLOTS {
             if let Err(error) = state.queue_slot(slot) {
-                state.slots = [SlotState::Idle; NUM_SLOTS];
+                state.abort_capture();
                 return Err(error);
             }
         }
-        state.video.stream_on()?;
+        if let Err(error) = state.video.stream_on() {
+            state.abort_capture();
+            return Err(error);
+        }
         state.active = true;
-        let deadline = Instant::now()
-            .checked_add(CAPTURE_ON_WARMUP_TIMEOUT)
-            .ok_or(ViError::InvalidGeometry("warmup deadline overflow"))?;
         for _ in 0..WARMUP_ON_STREAMON {
+            let deadline = Instant::now()
+                .checked_add(CAPTURE_ON_WARMUP_TIMEOUT)
+                .ok_or(ViError::InvalidGeometry("warmup deadline overflow"))?;
             let buffer = match state.dequeue_frame(deadline, CAPTURE_ON_WARMUP_TIMEOUT, false) {
                 Ok(buffer) => buffer,
                 Err(error) => {
@@ -701,7 +782,7 @@ impl Vi {
 
     pub fn capture_off(&mut self) -> Result<(), ViError> {
         let mut state = self.lock()?;
-        state.take_deferred_error()?;
+        state.begin_call()?;
         if state.leased_count > 0 {
             return Err(ViError::FramesOutstanding);
         }
@@ -716,11 +797,6 @@ impl Vi {
     }
 
     pub fn get_frame(&mut self, timeout: Duration) -> Result<ViFrame, ViError> {
-        let mut state = self.lock()?;
-        state.take_deferred_error()?;
-        if !state.active {
-            return Err(ViError::CaptureInactive);
-        }
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(ViError::Timeout(timeout))?;
@@ -728,7 +804,23 @@ impl Vi {
             if Instant::now() >= deadline {
                 return Err(ViError::Timeout(timeout));
             }
-            let buffer = state.dequeue_frame(deadline, timeout, true)?;
+            let mut state = self.lock()?;
+            state.begin_call()?;
+            if !state.active {
+                return Err(ViError::CaptureInactive);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let slice = remaining.min(POLL_SLICE);
+            let Some(buffer) = state.poll_and_dequeue(slice)? else {
+                drop(state);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(ViError::Timeout(timeout));
+                }
+                std::thread::sleep(remaining.min(POLL_SLEEP));
+                continue;
+            };
+            state.next_sequence = state.next_sequence.wrapping_add(1);
             if state.drop_remaining > 0 {
                 state.drop_remaining -= 1;
                 state.requeue_buffer(&buffer)?;
@@ -775,6 +867,7 @@ impl Vi {
         isp: IspSession,
         allocator: Arc<dyn BufferAllocator>,
         diagnostics: Vec<IspDiagnostic>,
+        owner: Option<ViOwner>,
     ) -> Self {
         let state = CaptureState {
             video,
@@ -791,6 +884,8 @@ impl Vi {
             leased_count: 0,
             three_d_nr: None,
             deferred_error: None,
+            pending_requeue: Vec::new(),
+            _owner: owner,
         };
         Self {
             shared: Arc::new(ViShared {
@@ -856,7 +951,7 @@ pub(crate) fn open_with_ports(
     allocator: Arc<dyn BufferAllocator>,
 ) -> Result<Vi, ViError> {
     let (isp, diagnostics) = crate::isp::start(cfg, isp)?;
-    Ok(Vi::from_ready(video, isp, allocator, diagnostics))
+    Ok(Vi::from_ready(video, isp, allocator, diagnostics, None))
 }
 
 #[cfg(test)]

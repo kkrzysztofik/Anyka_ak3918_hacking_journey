@@ -108,9 +108,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         })?;
         vi.capture_on()?;
 
-        let mut previous: Option<(u64, u64, u64)> = None;
-        for _ in 0..frames {
+        let mut previous: Option<(u64, u64, u64, u64)> = None;
+        for frame_index in 0..frames {
             let frame = vi.get_frame(Duration::from_secs(2))?;
+            if frame_index == 0 && frame.seq() != 4 {
+                return fail(format!(
+                    "cycle {cycle}: first usable sequence {} != 4 (startup drops)",
+                    frame.seq()
+                ));
+            }
             if frame.main_len() as u64 != expected_main {
                 return fail(format!(
                     "cycle {cycle}: main len {} != {expected_main}",
@@ -133,10 +139,25 @@ fn main() -> Result<(), Box<dyn Error>> {
                 ));
             }
             let hash = fnv1a64(main);
-            if let Some((previous_seq, previous_ts, previous_hash)) = previous {
+            let sub_bytes = frame.sub();
+            let Some((sub_min, sub_max)) = min_max(sub_bytes) else {
+                return fail(format!("cycle {cycle}: empty sub frame"));
+            };
+            if sub_min == sub_max {
+                return fail(format!(
+                    "cycle {cycle}: uniform sub frame (all bytes {sub_min})"
+                ));
+            }
+            let sub_hash = fnv1a64(sub_bytes);
+            if let Some((previous_seq, previous_ts, previous_hash, previous_sub_hash)) = previous {
                 if hash == previous_hash {
                     return fail(format!(
                         "cycle {cycle}: stale main frame (hash 0x{hash:016x})"
+                    ));
+                }
+                if sub_hash == previous_sub_hash {
+                    return fail(format!(
+                        "cycle {cycle}: stale sub frame (hash 0x{sub_hash:016x})"
                     ));
                 }
                 if frame.seq() <= previous_seq {
@@ -153,13 +174,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             println!(
-                "cycle {cycle}: seq={} ts_ms={} main_len={} sub_len={} hash=0x{hash:016x} min={min} max={max}",
+                "cycle {cycle}: seq={} ts_ms={} main_len={} sub_len={} main_hash=0x{hash:016x} main_min={min} main_max={max} sub_hash=0x{sub_hash:016x} sub_min={sub_min} sub_max={sub_max}",
                 frame.seq(),
                 frame.timestamp_ms(),
                 frame.main_len(),
                 frame.sub_len()
             );
-            previous = Some((frame.seq(), frame.timestamp_ms(), hash));
+            previous = Some((frame.seq(), frame.timestamp_ms(), hash, sub_hash));
         }
         vi.capture_off()?;
         drop(vi);

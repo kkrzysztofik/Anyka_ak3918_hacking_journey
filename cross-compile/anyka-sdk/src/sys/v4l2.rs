@@ -191,22 +191,24 @@ impl V4l2Device {
         request: u32,
         argument: &mut T,
     ) -> Result<(), V4l2Error> {
-        // SAFETY: the request number and argument layout match the V4L2 ABI;
-        // the file descriptor is live for the lifetime of `self`.
-        let result = unsafe {
-            libc::ioctl(
-                self.file.as_raw_fd(),
-                request as libc::c_ulong,
-                argument as *mut T,
-            )
-        };
-        if result < 0 {
-            Err(V4l2Error::Ioctl {
-                operation,
-                source: io::Error::last_os_error(),
-            })
-        } else {
-            Ok(())
+        loop {
+            // SAFETY: the request number and argument layout match the V4L2 ABI;
+            // the file descriptor is live for the lifetime of `self`.
+            let result = unsafe {
+                libc::ioctl(
+                    self.file.as_raw_fd(),
+                    request as libc::c_ulong,
+                    argument as *mut T,
+                )
+            };
+            if result >= 0 {
+                return Ok(());
+            }
+            let source = io::Error::last_os_error();
+            if should_retry_ioctl(&source) {
+                continue;
+            }
+            return Err(V4l2Error::Ioctl { operation, source });
         }
     }
 
@@ -331,6 +333,10 @@ impl V4l2Device {
         }
         Ok(pollfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0)
     }
+}
+
+fn should_retry_ioctl(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EINTR)
 }
 
 #[cfg(test)]

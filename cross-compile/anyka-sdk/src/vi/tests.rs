@@ -5,6 +5,7 @@ use crate::sys::v4l2::V4l2Buffer;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 fn attr_for(sensor: Resolution, main: Resolution, sub: Resolution) -> ChannelAttr {
@@ -221,22 +222,22 @@ fn test_buffer_layout_rejects_overflow() {
 #[test]
 fn test_three_d_nr_layout_and_ref_addresses() {
     let layout = three_d_nr_layout();
-    assert_eq!(layout.bytes, 2_764_800);
-    assert_eq!(layout.y_len, 1_843_200);
-    assert_eq!(layout.u_offset, 1_843_200);
-    assert_eq!(layout.u_len, 460_800);
-    assert_eq!(layout.v_offset, 2_304_000);
-    assert_eq!(layout.v_len, 460_800);
+    assert_eq!(layout.bytes, 3_686_400);
+    assert_eq!(layout.y_len, 2_457_600);
+    assert_eq!(layout.u_offset, 2_457_600);
+    assert_eq!(layout.u_len, 614_400);
+    assert_eq!(layout.v_offset, 3_072_000);
+    assert_eq!(layout.v_len, 614_400);
     let reference = three_d_nr_ref(0x8000_0000, &layout).expect("3D-NR reference");
     assert_eq!(
         reference,
         Isp3dNrRef {
             y_addr: 0x8000_0000,
-            y_size: 1_843_200,
-            u_addr: 0x801c_2000,
-            u_size: 460_800,
-            v_addr: 0x8023_2800,
-            v_size: 460_800,
+            y_size: 2_457_600,
+            u_addr: 0x8025_8000,
+            u_size: 614_400,
+            v_addr: 0x802e_e000,
+            v_size: 614_400,
         }
     );
 }
@@ -248,6 +249,15 @@ fn test_three_d_nr_ref_rejects_address_overflow() {
         three_d_nr_ref(u32::MAX, &layout),
         Err(ViError::InvalidGeometry(_))
     ));
+}
+
+#[test]
+fn test_vi_owner_claim_is_exclusive_until_released() {
+    let first = claim_vi_owner().expect("first owner");
+    assert!(matches!(claim_vi_owner(), Err(ViError::AlreadyOpen)));
+    drop(first);
+    let second = claim_vi_owner().expect("owner released on drop");
+    drop(second);
 }
 
 #[derive(Default)]
@@ -266,6 +276,7 @@ struct VideoState {
     next_timestamp_ms: i64,
     poll_ready: bool,
     fail_queue: Option<i32>,
+    fail_crop: bool,
     dequeue_count: usize,
 }
 
@@ -286,6 +297,7 @@ impl VideoState {
             next_timestamp_ms: 1000,
             poll_ready: true,
             fail_queue: None,
+            fail_crop: false,
             dequeue_count: 0,
         }
     }
@@ -328,11 +340,14 @@ impl VideoPort for FakeVideo {
     }
 
     fn set_crop(&mut self, left: i32, top: i32, width: u32, height: u32) -> Result<(), ViError> {
-        self.state
-            .lock()
-            .expect("video")
-            .crop_calls
-            .push((left, top, width, height));
+        let mut state = self.state.lock().expect("video");
+        if state.fail_crop {
+            return Err(ViError::V4l2 {
+                operation: "VIDIOC_S_CROP",
+                source: io::Error::from_raw_os_error(libc::EIO),
+            });
+        }
+        state.crop_calls.push((left, top, width, height));
         Ok(())
     }
 
@@ -660,17 +675,17 @@ fn test_set_channel_attr_configures_v4l2_and_3dnr_once() {
     vi.set_channel_attr(live_attr()).expect("configure VI");
     assert_eq!(
         allocator_state.lock().expect("allocator").allocations,
-        vec![2_764_800]
+        vec![3_686_400]
     );
     assert_eq!(
         isp_state.lock().expect("isp").refs,
         vec![Isp3dNrRef {
             y_addr: 0x8800_0000,
-            y_size: 1_843_200,
-            u_addr: 0x881c_2000,
-            u_size: 460_800,
-            v_addr: 0x8823_2800,
-            v_size: 460_800,
+            y_size: 2_457_600,
+            u_addr: 0x8825_8000,
+            u_size: 614_400,
+            v_addr: 0x882e_e000,
+            v_size: 614_400,
         }]
     );
     {
@@ -894,6 +909,88 @@ fn test_frame_drop_requeue_failure_is_reported_on_next_call() {
         Err(ViError::V4l2 { operation, .. }) => assert_eq!(operation, "VIDIOC_QBUF"),
         Err(other) => panic!("unexpected error: {other:?}"),
         Ok(()) => panic!("requeue failure was silently swallowed"),
+    }
+}
+
+#[test]
+fn test_deferred_requeue_is_retried_on_next_call() {
+    let (mut vi, video_state, _allocator_state, _isp_state) = configured_session();
+    vi.capture_on().expect("capture on");
+    let frame = vi.get_frame(Duration::from_secs(1)).expect("frame");
+    video_state.lock().expect("video").fail_queue = Some(libc::EIO);
+    drop(frame);
+    match vi.capture_off() {
+        Err(ViError::V4l2 { operation, .. }) => assert_eq!(operation, "VIDIOC_QBUF"),
+        Err(other) => panic!("unexpected error: {other:?}"),
+        Ok(()) => panic!("requeue failure was silently swallowed"),
+    }
+    let before = video_state.lock().expect("video").queue_calls.len();
+    video_state.lock().expect("video").fail_queue = None;
+    vi.capture_off()
+        .expect("next call retries the pending requeue");
+    assert_eq!(
+        video_state.lock().expect("video").queue_calls.len(),
+        before + 1
+    );
+}
+
+#[test]
+fn test_capture_on_queue_failure_resets_driver() {
+    let (mut vi, video_state, _allocator_state, _isp_state) = configured_session();
+    video_state.lock().expect("video").fail_queue = Some(libc::EIO);
+    match vi.capture_on() {
+        Err(ViError::V4l2 { operation, .. }) => assert_eq!(operation, "VIDIOC_QBUF"),
+        Err(other) => panic!("unexpected error: {other:?}"),
+        Ok(()) => panic!("capture_on unexpectedly succeeded"),
+    }
+    {
+        let video = video_state.lock().expect("video");
+        assert_eq!(video.request_counts, vec![4, 0]);
+        assert_eq!(video.stream_on, 0);
+        assert_eq!(video.stream_off, 1);
+    }
+    video_state.lock().expect("video").fail_queue = None;
+    vi.capture_on().expect("capture on after cleanup");
+    assert_eq!(
+        video_state.lock().expect("video").request_counts,
+        vec![4, 0, 4]
+    );
+}
+
+#[test]
+fn test_set_channel_attr_failure_clears_configuration() {
+    let (mut vi, video_state, _allocator_state, _isp_state) = configured_session();
+    video_state.lock().expect("video").fail_crop = true;
+    match vi.set_channel_attr(live_attr()) {
+        Err(ViError::V4l2 { operation, .. }) => assert_eq!(operation, "VIDIOC_S_CROP"),
+        Err(other) => panic!("unexpected error: {other:?}"),
+        Ok(()) => panic!("set_channel_attr unexpectedly succeeded"),
+    }
+    match vi.capture_on() {
+        Err(ViError::NotConfigured) => {}
+        Err(other) => panic!("unexpected error: {other:?}"),
+        Ok(()) => panic!("capture_on used stale geometry after a failed configure"),
+    }
+    video_state.lock().expect("video").fail_crop = false;
+    vi.set_channel_attr(live_attr()).expect("reconfigure");
+    vi.capture_on().expect("capture on after reconfigure");
+}
+
+#[test]
+fn test_get_frame_waits_while_another_thread_drops_a_frame() {
+    let (mut vi, _video_state, _allocator_state, _isp_state) = configured_session();
+    vi.capture_on().expect("capture on");
+    let mut frames = Vec::new();
+    for _ in 0..4 {
+        frames.push(vi.get_frame(Duration::from_secs(1)).expect("frame"));
+    }
+    let handle = thread::spawn(move || vi.get_frame(Duration::from_millis(500)));
+    thread::sleep(Duration::from_millis(20));
+    drop(frames.remove(0));
+    match handle.join() {
+        Ok(Ok(frame)) => assert_eq!(frame.seq(), 8),
+        Ok(Err(error)) => panic!("get_frame failed while a frame was released: {error:?}"),
+        Err(_) => panic!("get_frame thread panicked"),
     }
 }
 

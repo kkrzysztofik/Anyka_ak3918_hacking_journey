@@ -5,6 +5,8 @@ type GoldenWrite = (u32, u16, u16);
 type GoldenModule = (u16, u16, &'static [GoldenWrite]);
 type ModuleRow = (u16, u16, Vec<GoldenWrite>);
 
+// Values were independently checked with the ARM cross-gcc against the
+// vendored vendor headers; this table locks the transcription against edits.
 const GOLDEN: &[GoldenModule] = &[
     (0, 186, &[(0x4004_4902, 4, 182)]),
     (1, 192, &[(0x4004_4904, 4, 188)]),

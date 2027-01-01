@@ -81,6 +81,18 @@ fn test_parse_config_selects_day_subfile() {
 }
 
 #[test]
+fn test_parse_config_selects_day_subfile_when_not_first() {
+    let regs = [0x11, 0x22, 0x33, 0x44];
+    let mut file = subfile(1, 4, 0xBB, &regs);
+    file.extend_from_slice(&subfile(0, 4, 0xAA, &regs));
+    let day = parse_config(&file, SENSOR_ID, STYLE_ID).expect("day config");
+    assert_eq!(day.version, 4);
+    assert_eq!(day.modules.len(), 24);
+    assert_eq!(day.modules[0].bytes[4], 0xAA);
+    assert_eq!(day.sensor_regs, regs);
+}
+
+#[test]
 fn test_parse_config_requires_two_subfiles_and_day() {
     let regs = [0x11, 0x22, 0x33, 0x44];
     let one = subfile(0, 4, 0xAA, &regs);
@@ -267,6 +279,15 @@ fn test_sensor_cfg_load_reports_io_error() {
 fn test_module_helpers_are_imported_for_fixture_assumptions() {
     assert_eq!(MODULE_HEADER_SIZE, 4);
     assert_eq!(spec(0).map(|s| s.len), Some(186));
+}
+
+#[test]
+fn test_parse_config_selects_day_second_subfile() {
+    let regs = [0x11, 0x22, 0x33, 0x44];
+    let mut file = subfile(1, 4, 0xAA, &regs);
+    file.extend_from_slice(&subfile(0, 4, 0xBB, &regs));
+    let day = parse_config(&file, SENSOR_ID, STYLE_ID).expect("second-subfile day config");
+    assert_eq!(day.modules[0].bytes[4], 0xBB);
 }
 
 #[test]
