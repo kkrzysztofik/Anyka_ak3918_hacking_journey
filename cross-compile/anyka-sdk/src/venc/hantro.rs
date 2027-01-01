@@ -44,6 +44,27 @@ pub enum HantroError {
     BufferTooSmall { need: usize, got: usize },
 }
 
+/// Physical address and length of one encoder input slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HantroInput {
+    phys: u32,
+    len: usize,
+}
+
+impl HantroInput {
+    #[allow(dead_code)] // connected by the VENC service in Task 2.
+    pub(crate) fn new(phys: u32, len: usize) -> Option<Self> {
+        (phys != 0 && len != 0).then_some(Self { phys, len })
+    }
+
+    pub(crate) fn phys(self) -> u32 {
+        self.phys
+    }
+
+    pub(crate) fn len(self) -> usize {
+        self.len
+    }
+}
 /// One Hantro 8290 core, shared by all encoder sessions in the process.
 pub struct HantroDevice {
     uio: UioDevice,
@@ -81,6 +102,24 @@ impl HantroDevice {
         &mut self,
         session: &mut HantroSession,
         input: &IonBuffer,
+        output: &mut IonBuffer,
+        timeout: Duration,
+    ) -> Result<CompletedFrame, HantroError> {
+        self.encode_input(
+            session,
+            HantroInput {
+                phys: input.phys(),
+                len: input.len(),
+            },
+            output,
+            timeout,
+        )
+    }
+
+    pub(crate) fn encode_input(
+        &mut self,
+        session: &mut HantroSession,
+        input: HantroInput,
         output: &mut IonBuffer,
         timeout: Duration,
     ) -> Result<CompletedFrame, HantroError> {
@@ -263,7 +302,15 @@ impl HantroSession {
         Ok(self.encoder.reconfigure(rc_cfg)?)
     }
 
+    /// Input image bytes required by this session (main or sub channel).
+    pub fn input_bytes(&self) -> usize {
+        self.input_bytes
+    }
+
     pub fn scratch(&self) -> &IonBuffer {
         &self.scratch
     }
 }
+
+#[cfg(test)]
+mod tests;

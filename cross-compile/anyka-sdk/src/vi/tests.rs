@@ -1167,6 +1167,24 @@ fn test_vi_frame_is_send_and_sync() {
 }
 
 #[test]
+fn test_vi_frame_physical_addresses_follow_main_sub_offsets() {
+    let (mut vi, _video_state, _allocator_state, _isp_state) = configured_session();
+    vi.capture_on().expect("capture on");
+    let frame = vi.get_frame(Duration::from_secs(1)).expect("frame");
+    let main = frame.phys_at(0).expect("main physical address");
+    let sub = frame
+        .phys_at(frame.main_len())
+        .expect("sub physical address");
+    assert_ne!(main, 0);
+    assert_eq!(
+        sub,
+        main.checked_add(u32::try_from(frame.main_len()).expect("main len fits"))
+            .expect("sub address fits")
+    );
+    assert!(frame.phys_at(usize::MAX).is_none());
+}
+
+#[test]
 fn test_userptr_address_overflow_is_rejected() {
     assert_eq!(
         super::userptr_from_address(0x7000_0000).expect("fits 32 bits"),
