@@ -367,6 +367,62 @@ hand-copied ad hoc.
   `isp_*.conf` and calls the sensor-config matcher; `ak_vi_open` runs the ISP
   device open/init path and creates an ISP session.
 
+
+### 3D-NR reference allocation (shipped binary)
+
+The shipped `cross-compile/vendor-daemon/lib/libplat_vi.so` (md5
+`f924ed82e70147046ff460e6b543fe86`) is authoritative where its behavior differs
+from the repository C source. `ak_vi_set_channel_attr` calls
+`isp_3D_NR_create(1280, 960)` with constant arguments:
+
+```text
+00005680:	mov	r0, #1280	@ 0x500
+00005684:	mov	r1, #960	@ 0x3c0
+00005688:	bl	4394 <isp_3D_NR_create@plt>
+```
+
+`isp_3D_NR_create` computes `pixels = w*h` (`mul r4, r1, r0`), allocates
+`3*w*h` (`lsl r5, r4, #1; add r0, r5, r4`), sets Y size to `2*w*h`, and gives
+U and V `w*h/2` each. For 1280x960 that is 3,686,400 bytes total: Y =
+2,457,600 and U = V = 614,400. The repository C source implements a smaller
+2.25x layout; the SDK matches the shipped `.so`.
+
+```text
+000072c4 <isp_3D_NR_create>:
+    72c4:	push	{r4, r5, r6, lr}
+    72c8:	mul	r4, r1, r0
+    72cc:	sub	sp, sp, #24
+    72d0:	lsl	r5, r4, #1
+    72d4:	add	r0, r5, r4
+    72d8:	add	r0, r0, r0, lsr #31
+    72dc:	bic	r0, r0, #1
+    72e0:	bl	42b0 <akuio_alloc_pmem@plt>
+    72e4:	mov	r6, r0
+    72e8:	bl	4730 <akuio_vaddr2paddr@plt>
+    72ec:	cmp	r0, #0
+    72f0:	beq	7330 <isp_3D_NR_create+0x6c>
+    72f4:	add	r3, r4, #3
+    72f8:	cmp	r4, #0
+    72fc:	movlt	r4, r3
+    7300:	asr	r4, r4, #2
+    7304:	stm	sp, {r0, r5}
+    7308:	lsl	r4, r4, #1
+    730c:	add	r5, r0, r5
+    7310:	str	r5, [sp, #8]
+    7314:	mov	r0, sp
+    7318:	add	r5, r5, r4
+    731c:	str	r4, [sp, #12]
+    7320:	str	r5, [sp, #16]
+    7324:	str	r4, [sp, #20]
+    7328:	bl	45c8 <AK_ISP_set_3d_nr_ref_attr@plt>
+    732c:	mov	r0, r6
+    7330:	add	sp, sp, #24
+    7334:	pop	{r4, r5, r6, pc}
+```
+
+These excerpts were produced with the matching toolchain's
+`arm-unknown-linux-uclibcgnueabi-objdump -d --no-show-raw-insn` against that
+library. Other `libplat_vi.so` copies may differ; verify the md5 first.
 Rust can preserve the zero-copy shape: hold four pmem-backed USERPTR buffers,
 expose borrowed frame descriptors, and release the V4L2 buffer when the last
 encoder drops its view. The first port should not introduce per-frame pixel
