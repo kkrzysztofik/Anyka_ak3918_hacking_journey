@@ -6,6 +6,9 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+pub(crate) use crate::sys::isp::Isp3dNrRef;
+use crate::sys::isp::IspDevice;
+
 pub(crate) mod modules;
 pub(crate) mod config;
 
@@ -92,3 +95,125 @@ pub enum IspError {
         source: io::Error,
     },
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IspDiagnostic {
+    pub module_id: u16,
+    pub command: u32,
+    pub errno: i32,
+}
+
+pub(crate) trait IspPort: Send {
+    fn write_module(&mut self, command: u32, payload: &[u8]) -> io::Result<()>;
+    fn load_sensor(&mut self, registers: &[u8]) -> io::Result<()>;
+    fn set_3d_nr_ref(&mut self, attr: &Isp3dNrRef) -> io::Result<()>;
+}
+
+impl IspPort for IspDevice {
+    fn write_module(&mut self, command: u32, payload: &[u8]) -> io::Result<()> {
+        IspDevice::write_module(self, command, payload)
+    }
+
+    fn load_sensor(&mut self, registers: &[u8]) -> io::Result<()> {
+        IspDevice::load_sensor(self, registers)
+    }
+
+    fn set_3d_nr_ref(&mut self, attr: &Isp3dNrRef) -> io::Result<()> {
+        IspDevice::set_3d_nr_ref(self, attr)
+    }
+}
+
+pub(crate) struct IspSession {
+    port: Box<dyn IspPort>,
+    _cfg: SensorCfg,
+}
+
+impl IspSession {
+    pub(crate) fn open(cfg: &SensorCfg) -> Result<(Self, Vec<IspDiagnostic>), IspError> {
+        let device = IspDevice::open().map_err(|source| IspError::DeviceOpen {
+            path: PathBuf::from("/dev/isp_char"),
+            source,
+        })?;
+        start(cfg, Box::new(device))
+    }
+
+    pub(crate) fn set_3d_nr_ref(&mut self, attr: &Isp3dNrRef) -> Result<(), IspError> {
+        self.port.set_3d_nr_ref(attr).map_err(|source| IspError::Ioctl {
+            operation: "AK_ISP_SET_3D_NR_REF",
+            source,
+        })
+    }
+}
+
+pub(crate) fn start(
+    cfg: &SensorCfg,
+    mut port: Box<dyn IspPort>,
+) -> Result<(IspSession, Vec<IspDiagnostic>), IspError> {
+    let mut diagnostics = Vec::new();
+    for module in &cfg.modules {
+        let summary = modules::spec(module.id).ok_or(IspError::UnknownModule {
+            module_id: module.id,
+        })?;
+        let normalized =
+            modules::normalize_module(module.id, &module.bytes, cfg.version, summary)?;
+        for write in summary.writes {
+            let begin = usize::from(write.offset);
+            let end = begin.checked_add(usize::from(write.len)).ok_or(
+                IspError::ModuleOutOfBounds {
+                    module_id: module.id,
+                    offset: begin,
+                },
+            )?;
+            let payload = normalized.get(begin..end).ok_or(IspError::ModuleOutOfBounds {
+                module_id: module.id,
+                offset: begin,
+            })?;
+            if let Err(error) = port.write_module(write.command, payload) {
+                diagnostics.push(IspDiagnostic {
+                    module_id: module.id,
+                    command: write.command,
+                    errno: error.raw_os_error().unwrap_or(0),
+                });
+            }
+        }
+    }
+    port.load_sensor(&cfg.sensor_regs)
+        .map_err(|source| IspError::Ioctl {
+            operation: "AK_ISP_INIT_SENSOR_DEV",
+            source,
+        })?;
+    Ok((
+        IspSession {
+            port,
+            _cfg: cfg.clone(),
+        },
+        diagnostics,
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_cfg(version: u32) -> SensorCfg {
+    let modules = modules::MODULE_SPECS
+        .iter()
+        .map(|summary| {
+            let mut bytes = vec![(summary.id as u8).wrapping_add(1); usize::from(summary.len)];
+            bytes[0..2].copy_from_slice(&summary.id.to_le_bytes());
+            bytes[2..4].copy_from_slice(&summary.len.to_le_bytes());
+            ModuleBlock {
+                id: summary.id,
+                bytes,
+            }
+        })
+        .collect();
+    SensorCfg {
+        source: PathBuf::from("/test/isp.conf"),
+        version,
+        sensor_id: 0x1084,
+        style_id: 0,
+        modules,
+        sensor_regs: vec![0x11; 32],
+    }
+}
+
+#[cfg(test)]
+mod tests;

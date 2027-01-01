@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `/dev/isp_char` fd and raw ISP ioctl wrappers.
+
+use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+const ISP_DEVICE: &str = "/dev/isp_char";
+
+pub(crate) const AK_ISP_SET_3D_NR_REF: u32 = 0x4004_4967;
+pub(crate) const AK_ISP_INIT_SENSOR_DEV: u32 = 0x4004_4969;
+
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Isp3dNrRef {
+    pub(crate) y_addr: u32,
+    pub(crate) y_size: u32,
+    pub(crate) u_addr: u32,
+    pub(crate) u_size: u32,
+    pub(crate) v_addr: u32,
+    pub(crate) v_size: u32,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct SensorInitPara {
+    num: u32,
+    reg_info: u32,
+}
+
+pub(crate) struct IspDevice {
+    file: File,
+}
+
+impl IspDevice {
+    pub(crate) fn open() -> io::Result<Self> {
+        Self::open_path(Path::new(ISP_DEVICE))
+    }
+
+    pub(crate) fn open_path(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(path)?;
+        Ok(Self { file })
+    }
+
+    fn ioctl_raw(&self, command: u32, argument: *mut c_void) -> io::Result<()> {
+        // SAFETY: the caller passes the argument layout required by the
+        // Anyka ISP ioctl, and the descriptor is live for the lifetime of self.
+        let result = unsafe {
+            libc::ioctl(
+                self.file.as_raw_fd(),
+                command as libc::c_ulong,
+                argument,
+            )
+        };
+        if result < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn write_module(&self, command: u32, payload: &[u8]) -> io::Result<()> {
+        self.ioctl_raw(command, payload.as_ptr() as *mut c_void)
+    }
+
+    pub(crate) fn load_sensor(&self, registers: &[u8]) -> io::Result<()> {
+        if registers.len() % 4 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sensor register block is not a multiple of 4 bytes",
+            ));
+        }
+        let pointer = u32::try_from(registers.as_ptr() as usize).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sensor register pointer does not fit in 32 bits",
+            )
+        })?;
+        let mut params = SensorInitPara {
+            num: (registers.len() / 4) as u32,
+            reg_info: pointer,
+        };
+        self.ioctl_raw(
+            AK_ISP_INIT_SENSOR_DEV,
+            &mut params as *mut SensorInitPara as *mut c_void,
+        )
+    }
+
+    pub(crate) fn set_3d_nr_ref(&self, attr: &Isp3dNrRef) -> io::Result<()> {
+        self.ioctl_raw(
+            AK_ISP_SET_3D_NR_REF,
+            attr as *const Isp3dNrRef as *mut c_void,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests;
