@@ -6,6 +6,11 @@ use std::sync::Arc;
 use super::{DmaBuffer, ViShared};
 
 /// One leased main/sub frame pair from a dequeued V4L2 buffer.
+///
+/// The main and sub views are planar I420 bytes. Clones share the lease; the
+/// last clone dropped returns the V4L2 slot to the driver. Returned frames
+/// carry a nonzero timestamp and a sequence number assigned by
+/// [`Vi::get_frame`](crate::vi::Vi::get_frame).
 pub struct ViFrame {
     lease: Arc<FrameLease>,
 }
@@ -43,14 +48,25 @@ impl ViFrame {
         }
     }
 
+    /// Presentation timestamp in milliseconds derived from the V4L2 buffer.
+    ///
+    /// Frames with a zero timestamp are discarded by `get_frame`, so returned
+    /// frames always have a nonzero timestamp.
     pub fn timestamp_ms(&self) -> u64 {
         self.lease.timestamp_ms
     }
 
+    /// Per-session sequence number assigned by `get_frame`.
+    ///
+    /// It increments for every buffer `get_frame` dequeues, including frames
+    /// discarded as warmup or zero-timestamp frames, and continues across
+    /// capture restarts. It is not the V4L2 buffer sequence, and consecutive
+    /// returned frames are not guaranteed to have consecutive numbers.
     pub fn seq(&self) -> u64 {
         self.lease.sequence
     }
 
+    /// Borrowed main-channel data in planar I420 layout.
     pub fn main(&self) -> &[u8] {
         self.lease
             .buffer
@@ -59,6 +75,7 @@ impl ViFrame {
             .unwrap_or(&[])
     }
 
+    /// Borrowed sub-channel data in planar I420 layout.
     pub fn sub(&self) -> &[u8] {
         self.lease
             .buffer
@@ -68,10 +85,12 @@ impl ViFrame {
             .unwrap_or(&[])
     }
 
+    /// Length in bytes of the main-channel slice.
     pub fn main_len(&self) -> usize {
         self.lease.main_len
     }
 
+    /// Length in bytes of the sub-channel slice.
     pub fn sub_len(&self) -> usize {
         self.lease.sub_len
     }

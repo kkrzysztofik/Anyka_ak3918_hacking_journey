@@ -2,7 +2,7 @@
 //! Pure parsing and selection of the sensor ISP configuration file.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use super::modules::{MODULE_COUNT, MODULE_HEADER_SIZE, MODULE_MAX_SIZE, SENSOR_MODULE_ID, spec};
@@ -24,6 +24,11 @@ pub(crate) struct DayConfig {
 }
 
 impl SensorCfg {
+    /// Loads a configuration from a regular file or selects the matching file
+    /// in a directory using the camera's sensor and style identifiers.
+    ///
+    /// Directory candidates are tried in sorted file-name order; files larger
+    /// than 160 KiB and non-regular paths are rejected before parsing.
     pub fn load(path: &Path) -> Result<Self, IspError> {
         let metadata = fs::metadata(path).map_err(|source| IspError::ConfigIo {
             path: path.to_path_buf(),
@@ -31,25 +36,64 @@ impl SensorCfg {
         })?;
         if metadata.is_dir() {
             load_from_directory(path)
+        } else if metadata.is_file() {
+            load_from_file(path)
         } else {
-            load_from_file(path, metadata.len())
+            Err(IspError::ConfigIo {
+                path: path.to_path_buf(),
+                source: io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
+            })
         }
     }
 }
 
-fn load_from_file(path: &Path, size: u64) -> Result<SensorCfg, IspError> {
-    if size > ISP_CFG_MAX_SIZE as u64 {
-        return Err(IspError::ConfigTooLarge {
-            size: size as usize,
-            max: ISP_CFG_MAX_SIZE,
-        });
-    }
-    let sensor_id = read_sensor_id()?;
-    let style_id = read_style_id()?;
-    let data = fs::read(path).map_err(|source| IspError::ConfigIo {
+fn read_bounded<R: Read>(reader: R) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    reader
+        .take((ISP_CFG_MAX_SIZE + 1) as u64)
+        .read_to_end(&mut data)?;
+    Ok(data)
+}
+
+fn read_config_file(path: &Path) -> Result<Vec<u8>, IspError> {
+    let file = fs::File::open(path).map_err(|source| IspError::ConfigIo {
         path: path.to_path_buf(),
         source,
     })?;
+    let metadata = file.metadata().map_err(|source| IspError::ConfigIo {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(IspError::ConfigIo {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
+        });
+    }
+    let size = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+    if size > ISP_CFG_MAX_SIZE {
+        return Err(IspError::ConfigTooLarge {
+            size,
+            max: ISP_CFG_MAX_SIZE,
+        });
+    }
+    let data = read_bounded(file).map_err(|source| IspError::ConfigIo {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if data.len() > ISP_CFG_MAX_SIZE {
+        return Err(IspError::ConfigTooLarge {
+            size: data.len(),
+            max: ISP_CFG_MAX_SIZE,
+        });
+    }
+    Ok(data)
+}
+
+fn load_from_file(path: &Path) -> Result<SensorCfg, IspError> {
+    let sensor_id = read_sensor_id()?;
+    let style_id = read_style_id()?;
+    let data = read_config_file(path)?;
     let day = parse_config(&data, sensor_id, style_id)?;
     Ok(SensorCfg::from_parts(
         path.to_path_buf(),
@@ -91,17 +135,11 @@ fn load_from_directory(path: &Path) -> Result<SensorCfg, IspError> {
         }
     }
     for candidate_path in sorted_candidate_paths(candidates) {
-        let metadata = fs::metadata(&candidate_path).map_err(|source| IspError::ConfigIo {
-            path: candidate_path.clone(),
-            source,
-        })?;
-        if metadata.len() > ISP_CFG_MAX_SIZE as u64 {
-            continue;
-        }
-        let data = fs::read(&candidate_path).map_err(|source| IspError::ConfigIo {
-            path: candidate_path.clone(),
-            source,
-        })?;
+        let data = match read_config_file(&candidate_path) {
+            Ok(data) => data,
+            Err(IspError::ConfigTooLarge { .. }) => continue,
+            Err(error) => return Err(error),
+        };
         if let Ok(day) = parse_config(&data, sensor_id, style_id) {
             return Ok(SensorCfg::from_parts(
                 candidate_path,

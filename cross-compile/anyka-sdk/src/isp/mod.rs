@@ -29,6 +29,10 @@ pub(crate) struct SensorCfgInner {
     pub(crate) sensor_regs: Vec<u8>,
 }
 
+/// Parsed sensor ISP configuration loaded from an `isp_*.conf` file.
+///
+/// Clones share the parsed module and register data cheaply so the
+/// configuration can stay alive for the ISP session.
 #[derive(Debug, Clone)]
 pub struct SensorCfg {
     inner: Arc<SensorCfgInner>,
@@ -55,14 +59,17 @@ impl SensorCfg {
         }
     }
 
+    /// Path of the configuration file or directory that was loaded.
     pub fn source(&self) -> &Path {
         &self.inner.source
     }
 
+    /// Sensor ID matched against `/sys/ak_info_dump/sensor_id`.
     pub fn sensor_id(&self) -> u32 {
         self.inner.sensor_id
     }
 
+    /// Raw style ID byte matched against `/etc/jffs2/styleId` (0 if absent).
     pub fn style_id(&self) -> u8 {
         self.inner.style_id
     }
@@ -88,22 +95,29 @@ impl SensorCfg {
     }
 }
 
+/// Errors from loading or matching sensor ISP config and starting the ISP.
 #[derive(Debug, Error)]
 pub enum IspError {
+    /// Configuration file or directory could not be accessed.
     #[error("ISP config I/O failed for {path}: {source}")]
     ConfigIo {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
+    /// Configuration exceeds the 160 KiB limit.
     #[error("ISP config is {size} bytes; limit is {max}")]
     ConfigTooLarge { size: usize, max: usize },
+    /// Configuration ended before a header, module, or sensor block.
     #[error("ISP config is truncated at offset {offset}")]
     Truncated { offset: usize },
+    /// Header version is neither 3 nor 4.
     #[error("unsupported ISP config version {0}")]
     UnsupportedVersion(u32),
+    /// A header timestamp or subfile field is out of range.
     #[error("invalid ISP config header field {field}: {value}")]
     InvalidHeaderField { field: &'static str, value: u32 },
+    /// Header sensor or style does not match the camera.
     #[error(
         "ISP config sensor/style mismatch: want sensor {want_sensor:#x} style {want_style}, got sensor {got_sensor:#x} style {got_style}"
     )]
@@ -113,30 +127,39 @@ pub enum IspError {
         got_sensor: u32,
         got_style: u8,
     },
+    /// Module ID at the expected position differs from the table.
     #[error("ISP config module expected {expected} at offset {offset}, found {actual}")]
     UnexpectedModule {
         expected: u16,
         actual: u16,
         offset: usize,
     },
+    /// v4 module length differs from the module table.
     #[error("ISP config module {module_id} has length {actual}, expected {expected}")]
     ModuleLength {
         module_id: u16,
         actual: u16,
         expected: u16,
     },
+    /// v3 module length is below the header or above the size limit.
     #[error("ISP config module {module_id} has invalid length {length}")]
     InvalidModuleLength { module_id: u16, length: u16 },
+    /// A module write slice falls outside the module data.
     #[error("ISP config module {module_id} at offset {offset} does not fit")]
     ModuleOutOfBounds { module_id: u16, offset: usize },
+    /// Module ID is not present in the module table.
     #[error("unknown ISP module {module_id}")]
     UnknownModule { module_id: u16 },
+    /// Sensor register block length is invalid.
     #[error("ISP sensor block at offset {offset} has invalid length {length}")]
     InvalidSensorBlock { length: usize, offset: usize },
+    /// No day-mode (subfile id 0) configuration was found.
     #[error("ISP config has no day-mode subfile")]
     MissingDaySubfile,
+    /// The file contains fewer than two subfiles.
     #[error("ISP config has fewer than two subfiles ({count})")]
     TooFewSubfiles { count: usize },
+    /// Declared subfile length is smaller than the parsed contents.
     #[error(
         "ISP config subfile at offset {offset} declares length {declared}, but its contents need {minimum}"
     )]
@@ -145,14 +168,17 @@ pub enum IspError {
         declared: usize,
         minimum: usize,
     },
+    /// No suitable configuration file was found in the directory.
     #[error("no matching ISP config file in {0}")]
     NoMatchingConfig(PathBuf),
+    /// `/dev/isp_char` could not be opened.
     #[error("ISP device open failed for {path}: {source}")]
     DeviceOpen {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
+    /// An ISP device ioctl failed.
     #[error("ISP ioctl {operation} failed: {source}")]
     Ioctl {
         operation: &'static str,
@@ -161,10 +187,14 @@ pub enum IspError {
     },
 }
 
+/// Non-fatal ISP module write failure recorded during startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IspDiagnostic {
+    /// Module whose write failed.
     pub module_id: u16,
+    /// Vendor ISP ioctl command that failed.
     pub command: u32,
+    /// OS errno returned by the failed ioctl.
     pub errno: i32,
 }
 

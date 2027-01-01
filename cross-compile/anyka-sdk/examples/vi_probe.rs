@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Capture real sensor frames through the Rust VI/ISP path.
 //!
-//! Usage: vi_probe [config_path] [frames] [cycles] [restarts]
+//! Usage: vi_probe [config_path] [frames] [cycles] [restarts] [hold_checks]
 
 use std::env;
 use std::error::Error;
@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyka_sdk::isp::SensorCfg;
 use anyka_sdk::sys::ion::IonPool;
-use anyka_sdk::vi::{ChannelAttr, Rect, Resolution, Vi, ViFrame};
+use anyka_sdk::vi::{ChannelAttr, Rect, Resolution, Vi, ViError, ViFrame};
 
 #[derive(Debug)]
 struct ProbeError(String);
@@ -137,6 +137,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(value) => value.parse::<u32>()?,
         None => 0,
     };
+    let hold_checks = match args.next() {
+        Some(value) => value.parse::<u32>()?,
+        None => 0,
+    };
     if frames == 0 || cycles == 0 {
         return fail("frames and cycles must be greater than zero");
     }
@@ -180,9 +184,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut previous: Option<(u64, u64, u64, u64)> = None;
         for frame_index in 0..frames {
             let frame = vi.get_frame(Duration::from_secs(2))?;
-            if frame_index == 0 && frame.seq() != 4 {
+            if frame_index == 0 && frame.seq() < 4 {
                 return fail(format!(
-                    "cycle {cycle}: first usable sequence {} != 4 (startup drops)",
+                    "cycle {cycle}: first usable sequence {} < 4 (startup drops)",
                     frame.seq()
                 ));
             }
@@ -193,6 +197,77 @@ fn main() -> Result<(), Box<dyn Error>> {
                 expected_sub,
                 &mut previous,
             )?;
+        }
+        for hold in 0..hold_checks {
+            let mut held = Vec::with_capacity(4);
+            for acquire in 0..4 {
+                match vi.get_frame(Duration::from_secs(2)) {
+                    Ok(frame) => held.push(frame),
+                    Err(ViError::Timeout(_)) => {
+                        println!(
+                            "cycle {cycle}: lease-saturation {hold}: driver stalled after {} held frame(s)",
+                            held.len()
+                        );
+                        break;
+                    }
+                    Err(error) => {
+                        return fail(format!(
+                            "cycle {cycle}: lease-saturation {hold} acquire {acquire} failed: {error}"
+                        ));
+                    }
+                }
+            }
+            if held.is_empty() {
+                return fail(format!(
+                    "cycle {cycle}: lease-saturation {hold} could not acquire any frame"
+                ));
+            }
+            if held.len() == 4 {
+                match vi.get_frame(Duration::from_millis(50)) {
+                    Err(ViError::Timeout(_)) => {}
+                    Err(other) => {
+                        return fail(format!(
+                            "cycle {cycle}: get_frame with all slots leased failed: {other:?}"
+                        ));
+                    }
+                    Ok(_) => {
+                        return fail(format!(
+                            "cycle {cycle}: get_frame returned a fifth frame while all slots were leased"
+                        ));
+                    }
+                }
+            }
+            let (held_seq, held_ts, held_main_hash, held_sub_hash) = {
+                let Some(last) = held.last() else {
+                    return fail(format!("cycle {cycle}: lease-saturation held no frames"));
+                };
+                (
+                    last.seq(),
+                    last.timestamp_ms(),
+                    fnv1a64(last.main()),
+                    fnv1a64(last.sub()),
+                )
+            };
+            drop(held.remove(0));
+            let frame = match vi.get_frame(Duration::from_secs(2)) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    return fail(format!(
+                        "cycle {cycle}: lease-saturation {hold} after-release failed: {error}"
+                    ));
+                }
+            };
+            let mut check_previous = Some((held_seq, held_ts, held_main_hash, held_sub_hash));
+            verify_frame(
+                &frame,
+                &format!("cycle {cycle}: lease-saturation {hold}"),
+                expected_main,
+                expected_sub,
+                &mut check_previous,
+            )?;
+            previous = check_previous;
+            drop(frame);
+            drop(held);
         }
         vi.capture_off()?;
         for restart in 0..restarts {

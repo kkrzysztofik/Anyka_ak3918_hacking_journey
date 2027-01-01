@@ -39,67 +39,102 @@ const SLOT_ALIGN: usize = 4096;
 const THREE_D_NR_WIDTH: usize = 1280;
 const THREE_D_NR_HEIGHT: usize = 960;
 
+/// Width and height in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Resolution {
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
 }
 
+/// Crop rectangle in sensor pixel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
+    /// Left edge in pixels.
     pub left: i32,
+    /// Top edge in pixels.
     pub top: i32,
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
 }
 
+/// Requested crop and main/sub channel geometry.
+///
+/// [`Vi::set_channel_attr`] aligns widths to 32 pixels and heights to 8,
+/// validates bounds against the sensor, and caps the sub channel at 640x480.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChannelAttr {
+    /// Sensor crop rectangle.
     pub crop: Rect,
+    /// Main channel dimensions.
     pub main: Resolution,
+    /// Sub channel dimensions.
     pub sub: Resolution,
 }
 
+/// Errors from opening, configuring, and capturing through the VI device.
 #[derive(Debug, Error)]
 pub enum ViError {
+    /// The V4L2 device could not be opened.
     #[error("video device open failed for {path}: {source}")]
     Open {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
+    /// A V4L2 ioctl failed.
     #[error("V4L2 {operation} failed: {source}")]
     V4l2 {
         operation: &'static str,
         #[source]
         source: io::Error,
     },
+    /// The device does not advertise video-capture capability.
     #[error("video device lacks capture capability: {capabilities:#x}")]
     UnsupportedDevice { capabilities: u32 },
+    /// The sensor reported zero or invalid dimensions.
     #[error("invalid sensor resolution {width}x{height}")]
     InvalidSensorResolution { width: u32, height: u32 },
+    /// Requested channel geometry failed normalization or bounds checks.
     #[error("invalid channel geometry: {0}")]
     InvalidGeometry(&'static str),
+    /// ION buffer allocation failed.
     #[error("ION allocation failed: {0}")]
     Ion(#[from] IonError),
+    /// ISP configuration or startup failed.
     #[error("ISP startup failed: {0}")]
     Isp(#[from] IspError),
+    /// Capture was requested before `set_channel_attr` succeeded.
     #[error("channel attributes are not configured")]
     NotConfigured,
+    /// Channel attributes cannot be changed while capture is active.
     #[error("cannot change channel attributes while capture is active")]
     CaptureActive,
+    /// Capture is not active.
     #[error("capture is not active")]
     CaptureInactive,
+    /// A previous stop failed; retry it with `capture_off` before reuse.
+    #[error("a previous capture stop failed; call capture_off to retry")]
+    CleanupRequired,
+    /// Caller still holds frame leases.
     #[error("capture frames are still outstanding")]
     FramesOutstanding,
+    /// No usable frame arrived before the deadline.
     #[error("frame wait timed out after {0:?}")]
     Timeout(Duration),
+    /// A dequeued buffer did not match a queued slot.
     #[error("dequeued buffer index {index} does not match a queued slot")]
     UnexpectedBuffer { index: u32 },
+    /// A capture allocation is smaller than the required slot size.
     #[error("capture buffer is too small: need {needed} bytes, got {actual}")]
     BufferTooSmall { needed: usize, actual: usize },
+    /// The session mutex was poisoned by a panic.
     #[error("internal lock is poisoned")]
     LockPoisoned,
+    /// Another VI session still owns the process-wide capture device.
     #[error("a VI capture session is already open in this process")]
     AlreadyOpen,
 }
@@ -431,6 +466,7 @@ struct CaptureState {
     buffers: Vec<Arc<dyn DmaBuffer>>,
     slots: [SlotState; NUM_SLOTS],
     active: bool,
+    cleanup_required: bool,
     closing: bool,
     drop_remaining: u8,
     next_sequence: u64,
@@ -584,6 +620,11 @@ impl CaptureState {
     }
 
     fn poll_and_dequeue(&mut self, timeout: Duration) -> Result<Option<V4l2Buffer>, ViError> {
+        // Some V4L2 kernels report POLLERR when every buffer is leased; wait
+        // for a slot release instead of treating that as a driver failure.
+        if !self.slots.contains(&SlotState::Queued) {
+            return Ok(None);
+        }
         let ready = match self.video.poll_readable(timeout) {
             Ok(ready) => ready,
             Err(error) if is_retryable(&error) => return Ok(None),
@@ -611,7 +652,9 @@ impl CaptureState {
     fn abort_capture(&mut self) {
         // The camera driver rejects REQBUFS(0) with EINVAL; the next capture_on
         // re-requests four buffers, matching the vendor path.
-        let _ = self.video.stream_off();
+        let was_active = self.active;
+        let stop_failed = self.video.stream_off().is_err();
+        self.cleanup_required = self.cleanup_required || (was_active && stop_failed);
         self.active = false;
         self.drop_remaining = 0;
         self.slots = [SlotState::Idle; NUM_SLOTS];
@@ -619,8 +662,10 @@ impl CaptureState {
     }
 
     fn finalize_close(&mut self) {
-        if self.active {
-            let _ = self.video.stream_off();
+        if self.active || self.cleanup_required {
+            if self.video.stream_off().is_ok() {
+                self.cleanup_required = false;
+            }
             self.active = false;
         }
         self.drop_remaining = 0;
@@ -674,13 +719,25 @@ impl ViShared {
     }
 }
 
-/// Shared VI capture session.
+/// Shared VI capture session for the V4L2 device and ISP.
+///
+/// Typical call order: [`Vi::open`] -> [`Vi::set_channel_attr`] ->
+/// [`Vi::capture_on`] -> [`Vi::get_frame`] -> [`Vi::capture_off`]. Only one
+/// session holds the process-wide VI/ISP owner. A returned [`ViFrame`] keeps
+/// its capture slot leased until the last clone is dropped, at which point the
+/// slot is requeued. If a stop fails, later calls report
+/// [`ViError::CleanupRequired`] until [`Vi::capture_off`] succeeds.
 pub struct Vi {
     shared: Arc<ViShared>,
     diagnostics: Vec<IspDiagnostic>,
 }
 
 impl Vi {
+    /// Opens the ISP and V4L2 capture device and claims the process-wide VI owner.
+    ///
+    /// Clones of `cfg` share its parsed configuration data. Returns
+    /// [`ViError::AlreadyOpen`] if another session or its live frame leases
+    /// still hold the owner.
     pub fn open(cfg: &SensorCfg, pool: IonPool) -> Result<Self, ViError> {
         let owner = claim_vi_owner()?;
         let (isp, diagnostics) = IspSession::open(cfg)?;
@@ -698,6 +755,10 @@ impl Vi {
         ))
     }
 
+    /// Queries the sensor cropcap bounds.
+    ///
+    /// Returns [`ViError::InvalidSensorResolution`] if the driver reports zero
+    /// dimensions.
     pub fn sensor_resolution(&self) -> Result<Resolution, ViError> {
         let mut state = self.lock()?;
         state.begin_call()?;
@@ -708,9 +769,18 @@ impl Vi {
         Ok(Resolution { width, height })
     }
 
+    /// Normalizes and applies crop and main/sub channel geometry.
+    ///
+    /// Widths align to 32 pixels and heights to 8; bounds are validated against
+    /// the sensor, and the sub channel is capped at 640x480. Must be called
+    /// while capture is inactive. On failure the previous configuration is
+    /// cleared so a later `capture_on` cannot use stale geometry.
     pub fn set_channel_attr(&mut self, attr: ChannelAttr) -> Result<(), ViError> {
         let mut state = self.lock()?;
         state.begin_call()?;
+        if state.cleanup_required {
+            return Err(ViError::CleanupRequired);
+        }
         if state.active {
             return Err(ViError::CaptureActive);
         }
@@ -753,9 +823,17 @@ impl Vi {
         Ok(())
     }
 
+    /// Starts capture with four USERPTR buffers and drops the warmup frames.
+    ///
+    /// Idempotent while active. Returns [`ViError::CleanupRequired`] when a
+    /// previous stop failed; retry [`Vi::capture_off`] first. If setup or
+    /// warmup fails, the stream is stopped best-effort and the error returned.
     pub fn capture_on(&mut self) -> Result<(), ViError> {
         let mut state = self.lock()?;
         state.begin_call()?;
+        if state.cleanup_required {
+            return Err(ViError::CleanupRequired);
+        }
         if state.active {
             return Ok(());
         }
@@ -798,25 +876,41 @@ impl Vi {
         Ok(())
     }
 
+    /// Stops the stream and clears capture state.
+    ///
+    /// Returns [`ViError::FramesOutstanding`] while any [`ViFrame`] lease exists.
+    /// The driver rejects `REQBUFS(0)`, so the next `capture_on` re-requests the
+    /// four buffers. If an earlier abort could not stop the stream, this retries
+    /// the stop; a pending requeue error is returned only after the stop attempt.
     pub fn capture_off(&mut self) -> Result<(), ViError> {
         let mut state = self.lock()?;
-        state.begin_call()?;
         if state.leased_count > 0 {
             return Err(ViError::FramesOutstanding);
         }
-        if !state.active {
-            return Ok(());
+        if state.active || state.cleanup_required {
+            // The shipped driver returns EINVAL for REQBUFS(0); the next
+            // capture_on re-requests four buffers, as the vendor does. Do not
+            // retry pending QBUF operations before stopping the stream.
+            if let Err(error) = state.video.stream_off() {
+                state.active = false;
+                state.cleanup_required = true;
+                return Err(error);
+            }
+            state.active = false;
+            state.cleanup_required = false;
+            state.drop_remaining = 0;
+            state.slots = [SlotState::Idle; NUM_SLOTS];
+            state.pending_requeue.clear();
         }
-        // The shipped driver returns EINVAL for REQBUFS(0); initialise a fresh
-        // request for four buffers on the next capture_on, as the vendor does.
-        state.video.stream_off()?;
-        state.active = false;
-        state.drop_remaining = 0;
-        state.slots = [SlotState::Idle; NUM_SLOTS];
-        state.pending_requeue.clear();
-        Ok(())
+        state.take_deferred_error()
     }
 
+    /// Waits up to `timeout` for the next usable frame.
+    ///
+    /// Startup and zero-timestamp frames are discarded internally. While all
+    /// four slots are leased this waits for a slot release. Returns
+    /// [`ViError::CaptureInactive`] if capture is not active and
+    /// [`ViError::Timeout`] if no usable frame arrives.
     pub fn get_frame(&mut self, timeout: Duration) -> Result<ViFrame, ViError> {
         let deadline = Instant::now()
             .checked_add(timeout)
@@ -884,6 +978,7 @@ impl Vi {
         }
     }
 
+    /// Returns non-fatal ISP module write failures recorded during startup.
     pub fn isp_diagnostics(&self) -> &[IspDiagnostic] {
         &self.diagnostics
     }
@@ -904,6 +999,7 @@ impl Vi {
             buffers: Vec::new(),
             slots: [SlotState::Idle; NUM_SLOTS],
             active: false,
+            cleanup_required: false,
             closing: false,
             drop_remaining: 0,
             next_sequence: 0,

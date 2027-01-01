@@ -250,8 +250,10 @@ match logic in `ak_vi.c`/`isp_main.c`:
   reference), then select the matching day-mode subfile from the versioned file
   header(s).
 - Keep the config file bounded by the reference's 160 KiB limit and make every
-  header/offset read bounds-checked. The parser must return typed errors for
-  truncated, mismatched, or unsupported files; it must not panic on bad input.
+  header/offset read bounds-checked. Open each file once, read at most
+  `ISP_CFG_MAX_SIZE + 1` bytes, reject non-regular paths, and let the parser
+  return typed errors for truncated, mismatched, or unsupported files; it must
+  not panic on bad input.
 - Separate pure selection/parsing functions from filesystem reads so host tests
   can feed fixture buffers and sysfs values without touching `/sys`.
 
@@ -350,7 +352,11 @@ stops the stream; it does not issue `REQBUFS(0)`, because the camera driver
 returns `EINVAL` for that ioctl. The next `capture_on` re-requests four buffers,
 matching the vendor path. `capture_off` fails with `FramesOutstanding` if any
 frame handle still exists; this keeps a dequeued buffer from being re-queued
-while user code can still read it.
+while user code can still read it. If a stop fails, the session retains a
+cleanup-required state: `capture_on` and `set_channel_attr` reject with
+`CleanupRequired` until `capture_off` retries the stop successfully. Shutdown
+does not depend on pending `QBUF` retries; a deferred requeue error is returned
+after the stop attempt.
 
 `get_frame(timeout)` uses `poll` plus `VIDIOC_DQBUF`, matching returned buffer
 indexes to slots and validating the returned user pointer. It increments the
@@ -358,8 +364,10 @@ session sequence for every buffer dequeued by `get_frame` (the four STREAMON
 warmup dequeues are not counted), derives the millisecond timestamp
 from the V4L2 buffer timestamp, and internally discards startup frames and
 frames with a zero timestamp until it can return a usable frame or the
-deadline expires. `EINTR`/`EAGAIN` are retried; a deadline expiry is a typed
-timeout error. The reference drops four frames at STREAMON and three more in
+deadline expires. When no slots are queued (all frames leased), the wait does not
+poll the driver, so older kernels reporting `POLLERR` for an empty queue do not
+produce a false error; a slot release resumes polling. `EINTR`/`EAGAIN` are
+retried; a deadline expiry is a typed timeout error. The reference drops four frames at STREAMON and three more in
 its first get path; folding both into the capture session keeps that warm-up
 semantics while ensuring callers only see usable frames.
 
@@ -504,7 +512,7 @@ recoverable from git history.
 
 ## Implementation outcome
 
-Implemented on `feat/anyka-sdk-vi-isp` as the low-level `sys::v4l2`/`sys::isp` ABI, pure `isp::config`/`isp::modules`, `isp::start`, `vi::{Vi, ViFrame}`, and `examples/vi_probe.rs`. Host: 150 tests pass; Clippy with `-D warnings`, `cargo fmt --check`, and the ARM release build of `vi_probe` pass. The ARM probe links only `libc.so.0` and `libgcc_s.so.1`; it links no vendor video library.
+Implemented on `feat/anyka-sdk-vi-isp` as the low-level `sys::v4l2`/`sys::isp` ABI, pure `isp::config`/`isp::modules`, `isp::start`, `vi::{Vi, ViFrame}`, and `examples/vi_probe.rs`. Host: 153 tests pass; Clippy with `-D warnings`, `cargo fmt --check`, rustdoc with warnings denied, and the ARM release build of `vi_probe` pass. The ARM probe links only `libc.so.0` and `libgcc_s.so.1`; it links no vendor video library.
 
 Bench evidence (`192.168.2.198`, `/data/sensor/isp_gc1084.conf`, sensor `0x1084`, style 0, version `3.05_032401`):
 
@@ -513,7 +521,9 @@ Bench evidence (`192.168.2.198`, `/data/sensor/isp_gc1084.conf`, sensor `0x1084`
 - `vi_probe` passed 12 cycles of 3 frames plus a `capture_off`/`capture_on` restart inside each `Vi` session, 3 cycles of 3 frames plus restarts, and separate-process runs. Every cycle reported sensor 1280x720, the lengths above, non-uniform main and sub slices with distinct consecutive hashes for both, first usable sequence 4 (three startup drops), restarted frames at sequence 10 for the 3-frame cycles (sequence 9 in the 2-frame check), strictly increasing sequence and timestamps within the session, and `pool.free_bytes() == capacity` (25,165,824) after each cycle. During the final monitored 12-cycle run, open fds stayed at 6, mappings at 19, and VmRSS at 732 kB after warmup. Observed timestamp gaps were 60–200 ms because the probe performs full-frame scans on ARMv5TE before reading the next frame; that is a probe-processing limit, not a driver timestamp error.
 - The camera's shipped `libplat_vi.so` (md5 `f924ed82e70147046ff460e6b543fe86`) allocates the 1280x960 3D-NR reference buffer as `3*w*h` = 3,686,400 bytes (Y 2,457,600, U and V 614,400 each), not the 2,764,800 bytes computed by the repository C source. The committed disassembly is in `docs/reference/anyka-codec-deep-dive.md`; the SDK and tests match the shipped binary. Capture slots (2,306,048 bytes), the 640x480 sub-allocation floor, and four USERPTR buffers all worked on hardware.
 - Review fixes folded in: `get_frame` releases the session mutex while it waits so frame drops can requeue concurrently; `capture_on` aborts driver stream state on error; failed requeues are retried; V4L2 and ISP ioctls retry EINTR; V4L2 poll errors are surfaced; validation failures requeue their slot unless it is leased; channel configuration is cleared on setup failure; `SensorInitPara` uses a 16-bit count with padding; and `Vi::open` claims a process-wide owner token. Config parsing now uses `subfile_len` and accepts padding, sorts candidates deterministically, matches only `isp_*.conf`/`mipi_N_isp_*.conf`, and keeps `styleId` as the vendor's one raw byte. `SensorCfg` cloning shares its inner data, `DmaBuffer::userptr` rejects 64-bit overflow, production indexing is checked, and `ViFrame` has a `Send + Sync` assertion.
+- CodeRabbit review follow-ups: both config loading paths open once and read at most `ISP_CFG_MAX_SIZE + 1` bytes, rejecting non-regular files; `get_frame` skips polling when no slot is queued; stop failures retain `CleanupRequired` for a `capture_off` retry; `capture_off` shuts down without requiring pending `QBUF` retries to succeed; the probe accepts a first usable sequence of at least 4; and public capture APIs have rustdoc (including sequence/lease semantics and error recovery).
+- Post-review hardware validation: 3 cycles of 2 frames with one intra-session restart and one lease-saturation check per cycle passed. The camera driver stalled with 3 frames held (a fourth frame did not complete while one buffer remained queued), then capture resumed after releasing one lease; fd=6, maps=19, VmRSS=772 kB after warmup, and the ION pool was restored after every cycle.
 - The camera driver rejects `REQBUFS(0)` with `EINVAL`; `capture_off` therefore only stops the stream, and the next `capture_on` re-requests four buffers. Intra-session restart was validated on hardware. A final 2-cycle check on the rebuilt ARM binary (including the ISP EINTR retry) also passed with restarts.
-- `vendor-daemon` was disabled through the supervisor for the runs and re-enabled afterwards. It restarted with all three sockets, resumed ~15 fps encoding, and after stream warm-up `/api/diagnostics` reported `status: healthy`, `degraded_services: []`, and a stream frame age of 21 ms.
+- `vendor-daemon` was disabled through the supervisor for the runs and re-enabled afterwards. It restarted with all three sockets, resumed ~15 fps encoding, and after stream warm-up `/api/diagnostics` reported `status: healthy`, `degraded_services: []`, and a stream frame age of 13–47 ms.
 
 Deviations from the plan/design: the 3D-NR allocation matches the shipped binary's `3*w*h` layout rather than the C source's 2.25x formula; directory matching accepts structured `isp_`/`mipi_1_isp_`/`mipi_2_isp_` names and sorts candidates; a missing `sensor_if` defaults to DVP; `SensorCfg` exposes `source()`, `sensor_id()`, and `style_id()` and shares its data with `Arc`; the parser deliberately requires v3 module lengths of at least the 4-byte header and sensor blocks aligned to 4 bytes, stricter than the vendor's truncation acceptance; `capture_off` does not free buffers because the driver rejects `REQBUFS(0)`; and the actual chroma layout is planar I420, not NV12, so the next phase should prefer the existing I420 backend layout rather than adding an NV12 conversion.

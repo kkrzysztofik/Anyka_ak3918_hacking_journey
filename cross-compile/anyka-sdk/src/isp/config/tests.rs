@@ -271,6 +271,19 @@ fn test_candidates_are_sorted_by_name() {
 }
 
 #[test]
+fn test_bounded_read_caps_excess_input() {
+    let oversized = vec![0u8; ISP_CFG_MAX_SIZE + 100];
+    let data = read_bounded(std::io::Cursor::new(&oversized)).expect("bounded read");
+    assert_eq!(data.len(), ISP_CFG_MAX_SIZE + 1);
+}
+
+#[test]
+fn test_sensor_cfg_load_rejects_non_regular_file() {
+    let error = SensorCfg::load(Path::new("/dev/null")).expect_err("non-regular file");
+    assert!(matches!(error, IspError::ConfigIo { .. }));
+}
+
+#[test]
 fn test_parse_style_id_is_a_raw_binary_byte() {
     assert_eq!(parse_style_id(&[]), 0);
     assert_eq!(parse_style_id(&[0]), 0);

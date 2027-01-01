@@ -277,6 +277,7 @@ struct VideoState {
     poll_ready: bool,
     poll_error: Option<i32>,
     fail_queue: Option<i32>,
+    fail_stream_off: Option<i32>,
     fail_crop: bool,
     corrupt_userptr_once: bool,
     dequeue_count: usize,
@@ -300,6 +301,7 @@ impl VideoState {
             poll_ready: true,
             poll_error: None,
             fail_queue: None,
+            fail_stream_off: None,
             fail_crop: false,
             corrupt_userptr_once: false,
             dequeue_count: 0,
@@ -449,7 +451,13 @@ impl VideoPort for FakeVideo {
                 source: io::Error::from_raw_os_error(errno),
             });
         }
-        Ok(state.poll_ready && !state.queued.is_empty())
+        if state.queued.is_empty() {
+            return Err(ViError::V4l2 {
+                operation: "poll",
+                source: io::Error::from_raw_os_error(libc::EIO),
+            });
+        }
+        Ok(state.poll_ready)
     }
 
     fn stream_on(&mut self) -> Result<(), ViError> {
@@ -460,6 +468,12 @@ impl VideoPort for FakeVideo {
     fn stream_off(&mut self) -> Result<(), ViError> {
         let mut state = self.state.lock().expect("video");
         state.stream_off += 1;
+        if let Some(errno) = state.fail_stream_off {
+            return Err(ViError::V4l2 {
+                operation: "VIDIOC_STREAMOFF",
+                source: io::Error::from_raw_os_error(errno),
+            });
+        }
         state.queued.clear();
         Ok(())
     }
@@ -928,6 +942,9 @@ fn test_frame_drop_requeue_failure_is_reported_on_next_call() {
         Err(other) => panic!("unexpected error: {other:?}"),
         Ok(()) => panic!("requeue failure was silently swallowed"),
     }
+    assert_eq!(video_state.lock().expect("video").stream_off, 1);
+    vi.capture_off().expect("second capture_off after shutdown");
+    assert_eq!(video_state.lock().expect("video").stream_off, 1);
 }
 
 #[test]
@@ -937,19 +954,21 @@ fn test_deferred_requeue_is_retried_on_next_call() {
     let frame = vi.get_frame(Duration::from_secs(1)).expect("frame");
     video_state.lock().expect("video").fail_queue = Some(libc::EIO);
     drop(frame);
-    match vi.capture_off() {
+    match vi.get_frame(Duration::from_secs(1)) {
         Err(ViError::V4l2 { operation, .. }) => assert_eq!(operation, "VIDIOC_QBUF"),
         Err(other) => panic!("unexpected error: {other:?}"),
-        Ok(()) => panic!("requeue failure was silently swallowed"),
+        Ok(_) => panic!("requeue failure was silently swallowed"),
     }
     let before = video_state.lock().expect("video").queue_calls.len();
     video_state.lock().expect("video").fail_queue = None;
-    vi.capture_off()
+    let frame = vi
+        .get_frame(Duration::from_secs(1))
         .expect("next call retries the pending requeue");
     assert_eq!(
         video_state.lock().expect("video").queue_calls.len(),
         before + 1
     );
+    drop(frame);
 }
 
 #[test]
@@ -973,6 +992,41 @@ fn test_capture_on_queue_failure_resets_driver() {
         video_state.lock().expect("video").request_counts,
         vec![4, 4]
     );
+}
+#[test]
+fn test_abort_stream_off_failure_requires_capture_off_retry() {
+    let (mut vi, video_state, _allocator_state, _isp_state) = configured_session();
+    {
+        let mut video = video_state.lock().expect("video");
+        video.dequeue_errors.push_back(libc::EIO);
+        video.fail_stream_off = Some(libc::EIO);
+    }
+    match vi.capture_on() {
+        Err(ViError::V4l2 { operation, .. }) => assert_eq!(operation, "VIDIOC_DQBUF"),
+        Err(other) => panic!("unexpected error: {other:?}"),
+        Ok(()) => panic!("capture_on unexpectedly succeeded"),
+    }
+    assert_eq!(video_state.lock().expect("video").stream_off, 1);
+    match vi.capture_on() {
+        Err(ViError::CleanupRequired) => {}
+        Err(other) => panic!("unexpected error: {other:?}"),
+        Ok(()) => panic!("capture_on ignored an incomplete stop"),
+    }
+    match vi.set_channel_attr(live_attr()) {
+        Err(ViError::CleanupRequired) => {}
+        Err(other) => panic!("unexpected error: {other:?}"),
+        Ok(()) => panic!("set_channel_attr ran while cleanup was required"),
+    }
+    match vi.capture_off() {
+        Err(ViError::V4l2 { operation, .. }) => assert_eq!(operation, "VIDIOC_STREAMOFF"),
+        Err(other) => panic!("unexpected error: {other:?}"),
+        Ok(()) => panic!("capture_off ignored a failed stop"),
+    }
+    assert_eq!(video_state.lock().expect("video").stream_off, 2);
+    video_state.lock().expect("video").fail_stream_off = None;
+    vi.capture_off().expect("capture_off retries cleanup");
+    assert_eq!(video_state.lock().expect("video").stream_off, 3);
+    vi.capture_on().expect("capture after cleanup");
 }
 
 #[test]
