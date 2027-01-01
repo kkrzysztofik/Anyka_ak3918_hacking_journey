@@ -52,7 +52,6 @@ pub(crate) struct HantroInput {
 }
 
 impl HantroInput {
-    #[allow(dead_code)] // connected by the VENC service in Task 2.
     pub(crate) fn new(phys: u32, len: usize) -> Option<Self> {
         (phys != 0 && len != 0).then_some(Self { phys, len })
     }

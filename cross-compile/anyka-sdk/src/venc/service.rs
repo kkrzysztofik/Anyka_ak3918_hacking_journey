@@ -1,0 +1,746 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Capture/encode service connecting VI frames to Hantro H.264 sessions.
+
+use std::any::Any;
+use std::collections::VecDeque;
+use std::io;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use thiserror::Error;
+
+use crate::h264::job::EncoderConfig;
+use crate::h264::rc::RcConfig;
+use crate::sys::ion::{IonBuffer, IonPool};
+use crate::vi::{Vi, ViError, ViFrame};
+
+use super::hantro::{HantroDevice, HantroError, HantroInput, HantroSession};
+
+const INPUT_QUEUE_CAPACITY: usize = 2;
+const OUTPUT_QUEUE_CAPACITY: usize = 4;
+const CAPTURE_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+const ENCODE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Identifies one registered encoder stream within a [`VencService`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EncoderId(usize);
+
+impl EncoderId {
+    /// Zero-based position of the encoder in the `specs` passed to `start`.
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Which slice of a captured [`ViFrame`] an encoder consumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoChannel {
+    /// Main channel (sensor-native geometry).
+    Main,
+    /// Sub channel (640x360 on the bench camera).
+    Sub,
+}
+
+/// Configuration for one encoder stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncoderSpec {
+    /// Channel whose frame slice this encoder consumes.
+    pub channel: VideoChannel,
+    /// Static H.264 geometry and header settings.
+    pub video: EncoderConfig,
+    /// Initial rate-control and GOP settings.
+    pub rc: RcConfig,
+}
+
+/// One owned Annex B picture produced by the encoder service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedFrame {
+    data: Vec<u8>,
+    timestamp_ms: u64,
+    sequence: u64,
+    intra: bool,
+    channel: VideoChannel,
+}
+
+impl EncodedFrame {
+    /// Borrow the Annex B picture bytes.
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Consume the frame and return its owned Annex B bytes.
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
+    }
+
+    /// Capture timestamp in milliseconds, copied from the source VI frame.
+    pub fn timestamp_ms(&self) -> u64 {
+        self.timestamp_ms
+    }
+
+    /// Source VI sequence number, copied from the source VI frame.
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// Whether the picture is an IDR/intra picture.
+    pub fn is_intra(&self) -> bool {
+        self.intra
+    }
+
+    /// Channel that supplied the input frame.
+    pub fn channel(&self) -> VideoChannel {
+        self.channel
+    }
+}
+
+/// Errors from starting, stopping, or consuming the VENC service.
+#[derive(Debug, Error)]
+pub enum VencError {
+    /// VI capture failed.
+    #[error("VI capture failed: {0}")]
+    Capture(#[from] ViError),
+    /// Hantro backend or encoder-session operation failed.
+    #[error("Hantro backend failed: {0}")]
+    Backend(#[from] HantroError),
+    /// ION allocation failed.
+    #[error("ION allocation failed: {0}")]
+    Ion(#[from] crate::sys::ion::IonError),
+    /// A worker thread could not be spawned.
+    #[error("failed to spawn {role} worker: {source}")]
+    Spawn {
+        /// Worker role (capture or encode).
+        role: &'static str,
+        /// OS thread creation error.
+        #[source]
+        source: io::Error,
+    },
+    /// The service requires at least one encoder.
+    #[error("at least one encoder is required")]
+    NoEncoders,
+    /// An encoder id is not registered in this service.
+    #[error("encoder {0:?} does not exist")]
+    UnknownEncoder(EncoderId),
+    /// The selected frame slice length does not match the encoder session.
+    #[error("frame for {channel:?} has {actual} bytes; encoder needs {expected}")]
+    InvalidFrame {
+        /// Channel being encoded.
+        channel: VideoChannel,
+        /// Input bytes required by the encoder session.
+        expected: usize,
+        /// Input bytes available in the frame slice.
+        actual: usize,
+    },
+    /// The selected frame slice has no valid physical address.
+    #[error("frame for {channel:?} has no physical address")]
+    MissingFrameAddress {
+        /// Channel being encoded.
+        channel: VideoChannel,
+    },
+    /// The service is stopped or the stream is otherwise closed.
+    #[error("encoder stream is closed")]
+    StreamClosed,
+    /// No output frame arrived before the caller's deadline.
+    #[error("encoder stream timed out after {0:?}")]
+    Timeout(Duration),
+    /// A worker failed and stopped the service.
+    #[error("encoder worker failed: {0}")]
+    WorkerFailed(String),
+    /// A worker thread panicked.
+    #[error("{role} worker panicked")]
+    WorkerPanicked {
+        /// Worker role (capture or encode).
+        role: &'static str,
+    },
+    /// The service mutex is poisoned.
+    #[error("encoder service lock is poisoned")]
+    LockPoisoned,
+}
+
+/// A captured frame plus the lease guard that keeps its V4L2 slot alive.
+#[derive(Clone)]
+pub(crate) struct SourceFrame {
+    pub(crate) main_phys: Option<u32>,
+    pub(crate) sub_phys: Option<u32>,
+    pub(crate) main_len: usize,
+    pub(crate) sub_len: usize,
+    pub(crate) timestamp_ms: u64,
+    pub(crate) sequence: u64,
+    pub(crate) _guard: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl SourceFrame {
+    fn from_vi_frame(frame: ViFrame) -> Self {
+        let main_phys = frame.phys_at(0);
+        let sub_phys = frame.phys_at(frame.main_len());
+        let main_len = frame.main_len();
+        let sub_len = frame.sub_len();
+        let timestamp_ms = frame.timestamp_ms();
+        let sequence = frame.seq();
+        let guard: Arc<dyn Any + Send + Sync> = Arc::new(frame);
+        Self {
+            main_phys,
+            sub_phys,
+            main_len,
+            sub_len,
+            timestamp_ms,
+            sequence,
+            _guard: Some(guard),
+        }
+    }
+
+    pub(crate) fn slice(&self, channel: VideoChannel) -> (Option<u32>, usize) {
+        match channel {
+            VideoChannel::Main => (self.main_phys, self.main_len),
+            VideoChannel::Sub => (self.sub_phys, self.sub_len),
+        }
+    }
+}
+
+/// Capture source consumed by the capture worker.
+pub(crate) trait FrameSource: Send {
+    fn start(&mut self) -> Result<(), VencError>;
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<SourceFrame>, VencError>;
+    fn stop(&mut self) -> Result<(), VencError>;
+}
+
+/// Encoded bytes and frame type returned by an encoder backend.
+pub(crate) struct EncodedPayload {
+    pub(crate) data: Vec<u8>,
+    pub(crate) intra: bool,
+}
+
+/// Hardware encoder backend owned by the encode worker.
+pub(crate) trait EncodeBackend: Send {
+    fn create_session(&mut self, spec: &EncoderSpec) -> Result<usize, VencError>;
+    fn encode_frame(
+        &mut self,
+        session: usize,
+        input: HantroInput,
+        timeout: Duration,
+    ) -> Result<EncodedPayload, VencError>;
+}
+
+struct StreamState {
+    channel: VideoChannel,
+    input_bytes: usize,
+    input: VecDeque<SourceFrame>,
+    output: VecDeque<EncodedFrame>,
+    dropped_frames: u64,
+}
+
+struct ServiceState {
+    shutdown: bool,
+    fatal: Option<String>,
+    streams: Vec<StreamState>,
+    next_stream: usize,
+}
+
+struct ServiceShared {
+    state: Mutex<ServiceState>,
+    cv: Condvar,
+}
+
+impl ServiceShared {
+    fn new(streams: Vec<StreamState>) -> Self {
+        Self {
+            state: Mutex::new(ServiceState {
+                shutdown: false,
+                fatal: None,
+                streams,
+                next_stream: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, ServiceState>, VencError> {
+        self.state.lock().map_err(|_| VencError::LockPoisoned)
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.shutdown)
+            .unwrap_or(true)
+    }
+
+    fn begin_shutdown(&self, fatal: Option<String>) -> Result<(), VencError> {
+        let mut state = self.lock()?;
+        if let Some(message) = fatal
+            && state.fatal.is_none()
+        {
+            state.fatal = Some(message);
+        }
+        state.shutdown = true;
+        for stream in &mut state.streams {
+            stream.input.clear();
+            stream.output.clear();
+        }
+        drop(state);
+        self.cv.notify_all();
+        Ok(())
+    }
+
+    fn fail(&self, error: &VencError) {
+        let _ = self.begin_shutdown(Some(error.to_string()));
+    }
+
+    fn dispatch(&self, frame: SourceFrame) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.shutdown {
+            return;
+        }
+        let mut pushed = false;
+        for stream in &mut state.streams {
+            if stream.input.len() < INPUT_QUEUE_CAPACITY {
+                stream.input.push_back(frame.clone());
+                pushed = true;
+            } else {
+                stream.dropped_frames = stream.dropped_frames.saturating_add(1);
+            }
+        }
+        if pushed {
+            self.cv.notify_all();
+        }
+    }
+}
+
+struct Job {
+    stream: usize,
+    channel: VideoChannel,
+    input_bytes: usize,
+    frame: SourceFrame,
+}
+
+fn next_job(state: &mut ServiceState) -> Option<Job> {
+    let count = state.streams.len();
+    for offset in 0..count {
+        let index = (state.next_stream + offset) % count;
+        if let Some(frame) = state.streams[index].input.pop_front() {
+            let channel = state.streams[index].channel;
+            let input_bytes = state.streams[index].input_bytes;
+            state.next_stream = (index + 1) % count;
+            return Some(Job {
+                stream: index,
+                channel,
+                input_bytes,
+                frame,
+            });
+        }
+    }
+    None
+}
+
+struct CaptureExit {
+    source: Box<dyn FrameSource>,
+    result: Result<(), VencError>,
+}
+
+fn capture_worker(mut source: Box<dyn FrameSource>, shared: Arc<ServiceShared>) -> CaptureExit {
+    let mut result = Ok(());
+    loop {
+        if shared.is_shutdown() {
+            break;
+        }
+        match source.next_frame(CAPTURE_POLL_TIMEOUT) {
+            Ok(Some(frame)) => shared.dispatch(frame),
+            Ok(None) => {}
+            Err(error) => {
+                shared.fail(&error);
+                result = Err(error);
+                break;
+            }
+        }
+    }
+    CaptureExit { source, result }
+}
+
+fn encode_worker(
+    mut backend: Box<dyn EncodeBackend>,
+    shared: Arc<ServiceShared>,
+) -> Result<(), VencError> {
+    loop {
+        let job = {
+            let mut state = shared.lock()?;
+            loop {
+                if state.shutdown {
+                    return Ok(());
+                }
+                if let Some(job) = next_job(&mut state) {
+                    break job;
+                }
+                state = shared.cv.wait(state).map_err(|_| VencError::LockPoisoned)?;
+            }
+        };
+
+        let Job {
+            stream,
+            channel,
+            input_bytes,
+            frame,
+        } = job;
+        let (phys, len) = frame.slice(channel);
+        let Some(phys) = phys else {
+            let error = VencError::MissingFrameAddress { channel };
+            shared.fail(&error);
+            return Err(error);
+        };
+        if len != input_bytes {
+            let error = VencError::InvalidFrame {
+                channel,
+                expected: input_bytes,
+                actual: len,
+            };
+            shared.fail(&error);
+            return Err(error);
+        }
+        let Some(input) = HantroInput::new(phys, len) else {
+            let error = VencError::MissingFrameAddress { channel };
+            shared.fail(&error);
+            return Err(error);
+        };
+        let timestamp_ms = frame.timestamp_ms;
+        let sequence = frame.sequence;
+        let encoded = backend.encode_frame(stream, input, ENCODE_TIMEOUT);
+        drop(frame);
+        match encoded {
+            Ok(payload) => {
+                let frame = EncodedFrame {
+                    data: payload.data,
+                    timestamp_ms,
+                    sequence,
+                    intra: payload.intra,
+                    channel,
+                };
+                let mut state = shared.lock()?;
+                while state.streams[stream].output.len() >= OUTPUT_QUEUE_CAPACITY && !state.shutdown
+                {
+                    state = shared.cv.wait(state).map_err(|_| VencError::LockPoisoned)?;
+                }
+                if state.shutdown {
+                    return Ok(());
+                }
+                state.streams[stream].output.push_back(frame);
+                drop(state);
+                shared.cv.notify_all();
+            }
+            Err(error) => {
+                shared.fail(&error);
+                return Err(error);
+            }
+        }
+    }
+}
+
+struct WorkerThreads {
+    capture: JoinHandle<CaptureExit>,
+    encode: JoinHandle<Result<(), VencError>>,
+}
+
+fn spawn_worker<T: Send + 'static>(
+    role: &'static str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<JoinHandle<T>, VencError> {
+    thread::Builder::new()
+        .name(format!("venc-{role}"))
+        .spawn(work)
+        .map_err(|source| VencError::Spawn { role, source })
+}
+
+struct ViSource {
+    vi: Vi,
+}
+
+impl FrameSource for ViSource {
+    fn start(&mut self) -> Result<(), VencError> {
+        Ok(self.vi.capture_on()?)
+    }
+
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<SourceFrame>, VencError> {
+        match self.vi.get_frame(timeout) {
+            Ok(frame) => Ok(Some(SourceFrame::from_vi_frame(frame))),
+            Err(ViError::Timeout(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn stop(&mut self) -> Result<(), VencError> {
+        Ok(self.vi.capture_off()?)
+    }
+}
+
+fn output_buffer_bytes(video: &EncoderConfig) -> usize {
+    let luma = (video.width as usize).saturating_mul(video.height as usize);
+    let size = (luma / 2).max(128 * 1024);
+    (size + 7) & !7
+}
+
+struct HantroBackend {
+    device: HantroDevice,
+    pool: IonPool,
+    sessions: Vec<HantroSession>,
+    outputs: Vec<IonBuffer>,
+}
+
+impl HantroBackend {
+    fn new(device: HantroDevice, pool: IonPool) -> Self {
+        Self {
+            device,
+            pool,
+            sessions: Vec::new(),
+            outputs: Vec::new(),
+        }
+    }
+}
+
+impl EncodeBackend for HantroBackend {
+    fn create_session(&mut self, spec: &EncoderSpec) -> Result<usize, VencError> {
+        let session = HantroSession::new(spec.video, spec.rc, &self.pool)?;
+        let output = self.pool.alloc(output_buffer_bytes(&spec.video))?;
+        let input_bytes = session.input_bytes();
+        self.sessions.push(session);
+        self.outputs.push(output);
+        Ok(input_bytes)
+    }
+
+    fn encode_frame(
+        &mut self,
+        session: usize,
+        input: HantroInput,
+        timeout: Duration,
+    ) -> Result<EncodedPayload, VencError> {
+        let session_ref = self
+            .sessions
+            .get_mut(session)
+            .ok_or(VencError::UnknownEncoder(EncoderId(session)))?;
+        let output = self
+            .outputs
+            .get_mut(session)
+            .ok_or(VencError::UnknownEncoder(EncoderId(session)))?;
+        let done = self
+            .device
+            .encode_input(session_ref, input, output, timeout)?;
+        let data = output.bytes().get(..done.bytes).unwrap_or(&[]).to_vec();
+        Ok(EncodedPayload {
+            data,
+            intra: done.intra,
+        })
+    }
+}
+/// Shared VENC capture/encode service.
+pub struct VencService {
+    shared: Arc<ServiceShared>,
+    threads: Option<WorkerThreads>,
+}
+
+impl VencService {
+    /// Starts capture and encoding for the given encoder specifications.
+    ///
+    /// The caller must configure the `Vi` channel geometry before calling this.
+    /// The service opens the Hantro core, creates one session per spec, starts
+    /// VI capture, and spawns the capture and encode workers. Empty specs or
+    /// startup failures return an error without leaving workers running.
+    pub fn start(
+        vi: Vi,
+        pool: IonPool,
+        specs: Vec<EncoderSpec>,
+    ) -> Result<(Self, Vec<VencStream>), VencError> {
+        if specs.is_empty() {
+            return Err(VencError::NoEncoders);
+        }
+        let device = HantroDevice::open()?;
+        let backend: Box<dyn EncodeBackend> = Box::new(HantroBackend::new(device, pool));
+        let source: Box<dyn FrameSource> = Box::new(ViSource { vi });
+        Self::start_with_parts(source, backend, specs)
+    }
+
+    fn start_with_parts(
+        mut source: Box<dyn FrameSource>,
+        mut backend: Box<dyn EncodeBackend>,
+        specs: Vec<EncoderSpec>,
+    ) -> Result<(Self, Vec<VencStream>), VencError> {
+        if specs.is_empty() {
+            return Err(VencError::NoEncoders);
+        }
+        let mut input_sizes = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            input_sizes.push(backend.create_session(spec)?);
+        }
+        let mut streams = Vec::with_capacity(specs.len());
+        for (spec, input_bytes) in specs.iter().zip(input_sizes) {
+            streams.push(StreamState {
+                channel: spec.channel,
+                input_bytes,
+                input: VecDeque::new(),
+                output: VecDeque::new(),
+                dropped_frames: 0,
+            });
+        }
+        let shared = Arc::new(ServiceShared::new(streams));
+        source.start()?;
+        let capture_shared = Arc::clone(&shared);
+        let capture = spawn_worker("capture", move || capture_worker(source, capture_shared))?;
+        let encode_shared = Arc::clone(&shared);
+        let encode = match spawn_worker("encode", move || encode_worker(backend, encode_shared)) {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _ = shared.begin_shutdown(None);
+                if let Ok(mut exit) = capture.join() {
+                    let _ = exit.source.stop();
+                }
+                return Err(error);
+            }
+        };
+        let handles = specs
+            .iter()
+            .enumerate()
+            .map(|(index, spec)| VencStream {
+                id: EncoderId(index),
+                channel: spec.channel,
+                shared: Arc::clone(&shared),
+            })
+            .collect();
+        Ok((
+            Self {
+                shared,
+                threads: Some(WorkerThreads { capture, encode }),
+            },
+            handles,
+        ))
+    }
+
+    /// Stops both workers, releases their queued frames, and stops VI capture.
+    ///
+    /// Idempotent. Returns the first worker or capture-stop error.
+    pub fn stop(&mut self) -> Result<(), VencError> {
+        let Some(threads) = self.threads.take() else {
+            return Ok(());
+        };
+        let _ = self.shared.begin_shutdown(None);
+        let encode_result = match threads.encode.join() {
+            Ok(result) => result,
+            Err(_) => Err(VencError::WorkerPanicked { role: "encode" }),
+        };
+        let (mut source, capture_result) = match threads.capture.join() {
+            Ok(exit) => (Some(exit.source), exit.result),
+            Err(_) => (None, Err(VencError::WorkerPanicked { role: "capture" })),
+        };
+        let stop_result = match source.as_mut() {
+            Some(source) => source.stop(),
+            None => Ok(()),
+        };
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.shutdown = true;
+            for stream in &mut state.streams {
+                stream.input.clear();
+                stream.output.clear();
+            }
+        }
+        self.shared.cv.notify_all();
+        encode_result?;
+        capture_result?;
+        stop_result
+    }
+}
+
+impl Drop for VencService {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+/// Consumer handle for one encoder stream.
+pub struct VencStream {
+    id: EncoderId,
+    channel: VideoChannel,
+    shared: Arc<ServiceShared>,
+}
+
+impl VencStream {
+    /// Identifier of this stream within its service.
+    pub fn id(&self) -> EncoderId {
+        self.id
+    }
+
+    /// Channel this stream encodes.
+    pub fn channel(&self) -> VideoChannel {
+        self.channel
+    }
+
+    /// Wait up to `timeout` for the next encoded frame.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<EncodedFrame, VencError> {
+        let started = Instant::now();
+        let mut state = self.shared.lock()?;
+        let index = self.id.index();
+        if index >= state.streams.len() {
+            return Err(VencError::UnknownEncoder(self.id));
+        }
+        loop {
+            if let Some(frame) = state.streams[index].output.pop_front() {
+                drop(state);
+                self.shared.cv.notify_all();
+                return Ok(frame);
+            }
+            if let Some(message) = &state.fatal {
+                return Err(VencError::WorkerFailed(message.clone()));
+            }
+            if state.shutdown {
+                return Err(VencError::StreamClosed);
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                return Err(VencError::Timeout(timeout));
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+            let (guard, _) = self
+                .shared
+                .cv
+                .wait_timeout(state, remaining)
+                .map_err(|_| VencError::LockPoisoned)?;
+            state = guard;
+        }
+    }
+
+    /// Return the next encoded frame if one is already queued.
+    pub fn try_recv(&self) -> Result<Option<EncodedFrame>, VencError> {
+        let mut state = self.shared.lock()?;
+        let index = self.id.index();
+        if index >= state.streams.len() {
+            return Err(VencError::UnknownEncoder(self.id));
+        }
+        if let Some(frame) = state.streams[index].output.pop_front() {
+            drop(state);
+            self.shared.cv.notify_all();
+            return Ok(Some(frame));
+        }
+        if let Some(message) = &state.fatal {
+            return Err(VencError::WorkerFailed(message.clone()));
+        }
+        if state.shutdown {
+            return Err(VencError::StreamClosed);
+        }
+        Ok(None)
+    }
+
+    /// Number of input frames dropped for this stream because its queue was full.
+    pub fn dropped_frames(&self) -> u64 {
+        self.shared
+            .state
+            .lock()
+            .map(|state| {
+                state
+                    .streams
+                    .get(self.id.index())
+                    .map(|stream| stream.dropped_frames)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests;

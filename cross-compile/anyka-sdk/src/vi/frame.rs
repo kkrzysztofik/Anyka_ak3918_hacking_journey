@@ -86,7 +86,6 @@ impl ViFrame {
     }
 
     /// Physical address of `offset` bytes into the leased V4L2 slot.
-    #[allow(dead_code)] // connected by the VENC service in Task 2.
     pub(crate) fn phys_at(&self, offset: usize) -> Option<u32> {
         let offset = u32::try_from(offset).ok()?;
         self.lease.buffer.phys().checked_add(offset)
