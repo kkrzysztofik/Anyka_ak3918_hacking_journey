@@ -38,10 +38,10 @@ impl FakeIsp {
 impl IspPort for FakeIsp {
     fn write_module(&mut self, command: u32, payload: &[u8]) -> io::Result<()> {
         let mut state = self.state.lock().expect("fake state");
-        if let Some((fail_command, errno)) = state.fail_command {
-            if fail_command == command {
-                return Err(io::Error::from_raw_os_error(errno));
-            }
+        if let Some((fail_command, errno)) = state.fail_command
+            && fail_command == command
+        {
+            return Err(io::Error::from_raw_os_error(errno));
         }
         state.writes.push(ModuleCall {
             command,

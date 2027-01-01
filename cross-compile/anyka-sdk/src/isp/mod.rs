@@ -2,15 +2,15 @@
 //! Sensor ISP configuration, module setup, and ISP device session.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
 pub(crate) use crate::sys::isp::Isp3dNrRef;
 use crate::sys::isp::IspDevice;
 
-pub(crate) mod modules;
 pub(crate) mod config;
+pub(crate) mod modules;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ModuleBlock {
@@ -28,6 +28,20 @@ pub struct SensorCfg {
     pub(crate) sensor_regs: Vec<u8>,
 }
 
+impl SensorCfg {
+    pub fn source(&self) -> &Path {
+        &self.source
+    }
+
+    pub fn sensor_id(&self) -> u32 {
+        self.sensor_id
+    }
+
+    pub fn style_id(&self) -> u8 {
+        self.style_id
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum IspError {
     #[error("ISP config I/O failed for {path}: {source}")]
@@ -43,10 +57,7 @@ pub enum IspError {
     #[error("unsupported ISP config version {0}")]
     UnsupportedVersion(u32),
     #[error("invalid ISP config header field {field}: {value}")]
-    InvalidHeaderField {
-        field: &'static str,
-        value: u32,
-    },
+    InvalidHeaderField { field: &'static str, value: u32 },
     #[error(
         "ISP config sensor/style mismatch: want sensor {want_sensor:#x} style {want_style}, got sensor {got_sensor:#x} style {got_style}"
     )]
@@ -138,10 +149,12 @@ impl IspSession {
     }
 
     pub(crate) fn set_3d_nr_ref(&mut self, attr: &Isp3dNrRef) -> Result<(), IspError> {
-        self.port.set_3d_nr_ref(attr).map_err(|source| IspError::Ioctl {
-            operation: "AK_ISP_SET_3D_NR_REF",
-            source,
-        })
+        self.port
+            .set_3d_nr_ref(attr)
+            .map_err(|source| IspError::Ioctl {
+                operation: "AK_ISP_SET_3D_NR_REF",
+                source,
+            })
     }
 }
 
@@ -154,20 +167,22 @@ pub(crate) fn start(
         let summary = modules::spec(module.id).ok_or(IspError::UnknownModule {
             module_id: module.id,
         })?;
-        let normalized =
-            modules::normalize_module(module.id, &module.bytes, cfg.version, summary)?;
+        let normalized = modules::normalize_module(module.id, &module.bytes, cfg.version, summary)?;
         for write in summary.writes {
             let begin = usize::from(write.offset);
-            let end = begin.checked_add(usize::from(write.len)).ok_or(
-                IspError::ModuleOutOfBounds {
+            let end =
+                begin
+                    .checked_add(usize::from(write.len))
+                    .ok_or(IspError::ModuleOutOfBounds {
+                        module_id: module.id,
+                        offset: begin,
+                    })?;
+            let payload = normalized
+                .get(begin..end)
+                .ok_or(IspError::ModuleOutOfBounds {
                     module_id: module.id,
                     offset: begin,
-                },
-            )?;
-            let payload = normalized.get(begin..end).ok_or(IspError::ModuleOutOfBounds {
-                module_id: module.id,
-                offset: begin,
-            })?;
+                })?;
             if let Err(error) = port.write_module(write.command, payload) {
                 diagnostics.push(IspDiagnostic {
                     module_id: module.id,

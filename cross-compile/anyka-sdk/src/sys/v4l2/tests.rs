@@ -47,9 +47,8 @@ fn test_v4l2_ioctl_numbers_match_arm_headers() {
 fn test_v4l2_ch2_streamparm_encodes_private_payload() {
     let parm = V4l2Streamparm::ch2_output(640, 360);
     assert_eq!(parm.kind, 1);
-    let word = |offset: usize| {
-        u32::from_ne_bytes(parm.raw[offset..offset + 4].try_into().expect("word"))
-    };
+    let word =
+        |offset: usize| u32::from_ne_bytes(parm.raw[offset..offset + 4].try_into().expect("word"));
     assert_eq!(word(0), 1);
     assert_eq!(word(4), 640);
     assert_eq!(word(8), 360);

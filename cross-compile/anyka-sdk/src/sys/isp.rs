@@ -54,13 +54,8 @@ impl IspDevice {
     fn ioctl_raw(&self, command: u32, argument: *mut c_void) -> io::Result<()> {
         // SAFETY: the caller passes the argument layout required by the
         // Anyka ISP ioctl, and the descriptor is live for the lifetime of self.
-        let result = unsafe {
-            libc::ioctl(
-                self.file.as_raw_fd(),
-                command as libc::c_ulong,
-                argument,
-            )
-        };
+        let result =
+            unsafe { libc::ioctl(self.file.as_raw_fd(), command as libc::c_ulong, argument) };
         if result < 0 {
             Err(io::Error::last_os_error())
         } else {
@@ -73,7 +68,7 @@ impl IspDevice {
     }
 
     pub(crate) fn load_sensor(&self, registers: &[u8]) -> io::Result<()> {
-        if registers.len() % 4 != 0 {
+        if !registers.len().is_multiple_of(4) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "sensor register block is not a multiple of 4 bytes",

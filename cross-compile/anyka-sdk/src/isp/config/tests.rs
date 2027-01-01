@@ -1,9 +1,9 @@
 use super::*;
 use crate::isp::IspError;
+use crate::isp::SensorCfg;
 use crate::isp::modules::{
     MODULE_HEADER_SIZE, MODULE_MAX_SIZE, MODULE_SPECS, SENSOR_MODULE_ID, spec,
 };
-use crate::isp::SensorCfg;
 use std::path::Path;
 
 const SENSOR_ID: u32 = 0x1084;
@@ -208,7 +208,10 @@ fn test_parse_config_rejects_v3_bad_module_length() {
     let error = parse_config(&file, SENSOR_ID, STYLE_ID).expect_err("v3 zero length");
     assert!(matches!(
         error,
-        IspError::InvalidModuleLength { module_id: 0, length: 0 }
+        IspError::InvalidModuleLength {
+            module_id: 0,
+            length: 0
+        }
     ));
 
     modules[0] = raw_module(0, (MODULE_MAX_SIZE + 1) as u16, 4);

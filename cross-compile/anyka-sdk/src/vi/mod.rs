@@ -3,13 +3,20 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use crate::isp::{Isp3dNrRef, IspError};
-use crate::sys::ion::IonError;
-use crate::sys::v4l2::V4l2Error;
+use crate::isp::{Isp3dNrRef, IspDiagnostic, IspError, IspSession, SensorCfg};
+use crate::sys::ion::{IonBuffer, IonError, IonPool};
+use crate::sys::v4l2::{
+    V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_CAP_VIDEO_CAPTURE, V4L2_MEMORY_USERPTR, V4l2Buffer,
+    V4l2Device, V4l2Error,
+};
+
+mod frame;
+pub use frame::ViFrame;
 
 const WIDTH_ALIGN: u32 = 32;
 const HEIGHT_ALIGN: u32 = 8;
@@ -257,10 +264,7 @@ pub(crate) fn three_d_nr_layout() -> ThreeDnrLayout {
     }
 }
 
-pub(crate) fn three_d_nr_ref(
-    phys: u32,
-    layout: &ThreeDnrLayout,
-) -> Result<Isp3dNrRef, ViError> {
+pub(crate) fn three_d_nr_ref(phys: u32, layout: &ThreeDnrLayout) -> Result<Isp3dNrRef, ViError> {
     Ok(Isp3dNrRef {
         y_addr: add_offset(phys, layout.y_offset)?,
         y_size: u32_len(layout.y_len)?,
@@ -280,6 +284,579 @@ fn add_offset(base: u32, offset: usize) -> Result<u32, ViError> {
 
 fn u32_len(len: usize) -> Result<u32, ViError> {
     u32::try_from(len).map_err(|_| ViError::InvalidGeometry("3D-NR size exceeds 32 bits"))
+}
+
+const NUM_SLOTS: usize = 4;
+const WARMUP_ON_STREAMON: usize = 4;
+const WARMUP_IN_GET: u8 = 3;
+const CAPTURE_ON_WARMUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) trait VideoPort: Send {
+    fn querycap(&mut self) -> Result<u32, ViError>;
+    fn cropcap_bounds(&mut self) -> Result<(u32, u32), ViError>;
+    fn set_crop(&mut self, left: i32, top: i32, width: u32, height: u32) -> Result<(), ViError>;
+    fn set_main_format(&mut self, width: u32, height: u32) -> Result<(), ViError>;
+    fn set_sub_format(&mut self, width: u32, height: u32) -> Result<(), ViError>;
+    fn request_buffers(&mut self, count: u32) -> Result<(), ViError>;
+    fn queue_buffer(&mut self, index: u32, userptr: u32, length: u32) -> Result<(), ViError>;
+    fn dequeue_buffer(&mut self) -> Result<V4l2Buffer, ViError>;
+    fn poll_readable(&mut self, timeout: Duration) -> Result<bool, ViError>;
+    fn stream_on(&mut self) -> Result<(), ViError>;
+    fn stream_off(&mut self) -> Result<(), ViError>;
+}
+
+impl VideoPort for V4l2Device {
+    fn querycap(&mut self) -> Result<u32, ViError> {
+        V4l2Device::querycap(self).map_err(ViError::from)
+    }
+
+    fn cropcap_bounds(&mut self) -> Result<(u32, u32), ViError> {
+        V4l2Device::cropcap_bounds(self).map_err(ViError::from)
+    }
+
+    fn set_crop(&mut self, left: i32, top: i32, width: u32, height: u32) -> Result<(), ViError> {
+        V4l2Device::set_crop(self, left, top, width, height).map_err(ViError::from)
+    }
+
+    fn set_main_format(&mut self, width: u32, height: u32) -> Result<(), ViError> {
+        V4l2Device::set_format(self, width, height).map_err(ViError::from)
+    }
+
+    fn set_sub_format(&mut self, width: u32, height: u32) -> Result<(), ViError> {
+        V4l2Device::set_sub_format(self, width, height).map_err(ViError::from)
+    }
+
+    fn request_buffers(&mut self, count: u32) -> Result<(), ViError> {
+        V4l2Device::request_buffers(self, count).map_err(ViError::from)
+    }
+
+    fn queue_buffer(&mut self, index: u32, userptr: u32, length: u32) -> Result<(), ViError> {
+        V4l2Device::queue_buffer(self, index, userptr, length).map_err(ViError::from)
+    }
+
+    fn dequeue_buffer(&mut self) -> Result<V4l2Buffer, ViError> {
+        V4l2Device::dequeue_buffer(self).map_err(ViError::from)
+    }
+
+    fn poll_readable(&mut self, timeout: Duration) -> Result<bool, ViError> {
+        V4l2Device::poll_readable(self, timeout).map_err(ViError::from)
+    }
+
+    fn stream_on(&mut self) -> Result<(), ViError> {
+        V4l2Device::stream_on(self).map_err(ViError::from)
+    }
+
+    fn stream_off(&mut self) -> Result<(), ViError> {
+        V4l2Device::stream_off(self).map_err(ViError::from)
+    }
+}
+
+pub(crate) trait DmaBuffer: Send + Sync {
+    fn phys(&self) -> u32;
+    fn userptr(&self) -> u32;
+    fn byte_len(&self) -> usize;
+    fn bytes(&self) -> &[u8];
+}
+
+impl DmaBuffer for IonBuffer {
+    fn phys(&self) -> u32 {
+        IonBuffer::phys(self)
+    }
+
+    fn userptr(&self) -> u32 {
+        self.bytes().as_ptr() as usize as u32
+    }
+
+    fn byte_len(&self) -> usize {
+        IonBuffer::len(self)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        IonBuffer::bytes(self)
+    }
+}
+
+pub(crate) trait BufferAllocator: Send + Sync {
+    fn alloc(&self, len: usize) -> Result<Arc<dyn DmaBuffer>, IonError>;
+}
+
+pub(crate) struct IonAllocator {
+    pool: IonPool,
+}
+
+impl IonAllocator {
+    pub(crate) fn new(pool: IonPool) -> Self {
+        Self { pool }
+    }
+}
+
+impl BufferAllocator for IonAllocator {
+    fn alloc(&self, len: usize) -> Result<Arc<dyn DmaBuffer>, IonError> {
+        let buffer: Arc<dyn DmaBuffer> = Arc::new(self.pool.alloc(len)?);
+        Ok(buffer)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    Idle,
+    Queued,
+    Leased,
+}
+
+struct CaptureState {
+    video: Box<dyn VideoPort>,
+    isp: IspSession,
+    allocator: Arc<dyn BufferAllocator>,
+    attr: Option<ChannelAttr>,
+    layout: Option<BufferLayout>,
+    buffers: Vec<Arc<dyn DmaBuffer>>,
+    slots: [SlotState; NUM_SLOTS],
+    active: bool,
+    closing: bool,
+    drop_remaining: u8,
+    next_sequence: u64,
+    leased_count: usize,
+    three_d_nr: Option<Arc<dyn DmaBuffer>>,
+    deferred_error: Option<ViError>,
+}
+
+impl CaptureState {
+    fn take_deferred_error(&mut self) -> Result<(), ViError> {
+        match self.deferred_error.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn ensure_buffers(&mut self) -> Result<(), ViError> {
+        let layout = self.layout.ok_or(ViError::NotConfigured)?;
+        if self.buffers.is_empty() {
+            let mut buffers: Vec<Arc<dyn DmaBuffer>> = Vec::with_capacity(NUM_SLOTS);
+            for _ in 0..NUM_SLOTS {
+                let buffer = self.allocator.alloc(layout.slot_len)?;
+                if buffer.byte_len() < layout.slot_len {
+                    return Err(ViError::BufferTooSmall {
+                        needed: layout.slot_len,
+                        actual: buffer.byte_len(),
+                    });
+                }
+                buffers.push(buffer);
+            }
+            self.buffers = buffers;
+        } else {
+            for buffer in &self.buffers {
+                if buffer.byte_len() < layout.slot_len {
+                    return Err(ViError::BufferTooSmall {
+                        needed: layout.slot_len,
+                        actual: buffer.byte_len(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn queue_slot(&mut self, slot: usize) -> Result<(), ViError> {
+        let index =
+            u32::try_from(slot).map_err(|_| ViError::UnexpectedBuffer { index: slot as u32 })?;
+        let (userptr, length) = {
+            let buffer = self
+                .buffers
+                .get(slot)
+                .ok_or(ViError::UnexpectedBuffer { index })?;
+            let length = u32::try_from(buffer.byte_len())
+                .map_err(|_| ViError::InvalidGeometry("capture buffer exceeds 32-bit length"))?;
+            (buffer.userptr(), length)
+        };
+        self.video.queue_buffer(index, userptr, length)?;
+        *self
+            .slots
+            .get_mut(slot)
+            .ok_or(ViError::UnexpectedBuffer { index })? = SlotState::Queued;
+        Ok(())
+    }
+
+    fn validate_buffer(&self, buffer: &V4l2Buffer) -> Result<(), ViError> {
+        let index = buffer.index;
+        if buffer.kind != V4L2_BUF_TYPE_VIDEO_CAPTURE || buffer.memory != V4L2_MEMORY_USERPTR {
+            return Err(ViError::UnexpectedBuffer { index });
+        }
+        let slot = usize::try_from(index).map_err(|_| ViError::UnexpectedBuffer { index })?;
+        let stored = self
+            .buffers
+            .get(slot)
+            .ok_or(ViError::UnexpectedBuffer { index })?;
+        if self.slots.get(slot).copied() != Some(SlotState::Queued)
+            || buffer.userptr != stored.userptr()
+        {
+            return Err(ViError::UnexpectedBuffer { index });
+        }
+        Ok(())
+    }
+
+    fn requeue_buffer(&mut self, buffer: &V4l2Buffer) -> Result<(), ViError> {
+        let index = buffer.index;
+        let slot = usize::try_from(index).map_err(|_| ViError::UnexpectedBuffer { index })?;
+        let (expected_userptr, length) = {
+            let stored = self
+                .buffers
+                .get(slot)
+                .ok_or(ViError::UnexpectedBuffer { index })?;
+            let length = u32::try_from(stored.byte_len())
+                .map_err(|_| ViError::InvalidGeometry("capture buffer exceeds 32-bit length"))?;
+            (stored.userptr(), length)
+        };
+        if buffer.userptr != expected_userptr {
+            return Err(ViError::UnexpectedBuffer { index });
+        }
+        self.video.queue_buffer(index, expected_userptr, length)?;
+        if let Some(state) = self.slots.get_mut(slot) {
+            *state = SlotState::Queued;
+        }
+        Ok(())
+    }
+
+    fn dequeue_frame(
+        &mut self,
+        deadline: Instant,
+        timeout: Duration,
+        count_sequence: bool,
+    ) -> Result<V4l2Buffer, ViError> {
+        loop {
+            if Instant::now() >= deadline {
+                return Err(ViError::Timeout(timeout));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let ready = match self.video.poll_readable(remaining) {
+                Ok(ready) => ready,
+                Err(error) if is_retryable(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            if !ready {
+                continue;
+            }
+            let buffer = match self.video.dequeue_buffer() {
+                Ok(buffer) => buffer,
+                Err(error) if is_retryable(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            self.validate_buffer(&buffer)?;
+            if count_sequence {
+                self.next_sequence = self.next_sequence.wrapping_add(1);
+            }
+            return Ok(buffer);
+        }
+    }
+
+    fn abort_capture(&mut self) {
+        let _ = self.video.stream_off();
+        self.active = false;
+        self.drop_remaining = 0;
+        self.slots = [SlotState::Idle; NUM_SLOTS];
+    }
+
+    fn finalize_close(&mut self) {
+        if self.active {
+            let _ = self.video.stream_off();
+            self.active = false;
+        }
+        self.drop_remaining = 0;
+        self.slots = [SlotState::Idle; NUM_SLOTS];
+    }
+}
+
+struct ViShared {
+    state: Mutex<CaptureState>,
+}
+
+impl ViShared {
+    fn release_slot(&self, slot: usize) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        state.leased_count = state.leased_count.saturating_sub(1);
+        if state.closing {
+            if state.leased_count == 0 {
+                state.finalize_close();
+            }
+            return;
+        }
+        if state.active
+            && let Err(error) = state.queue_slot(slot)
+        {
+            state.deferred_error = Some(error);
+        }
+    }
+}
+
+/// Shared VI capture session.
+pub struct Vi {
+    shared: Arc<ViShared>,
+    diagnostics: Vec<IspDiagnostic>,
+}
+
+impl Vi {
+    pub fn open(cfg: &SensorCfg, pool: IonPool) -> Result<Self, ViError> {
+        let (isp, diagnostics) = IspSession::open(cfg)?;
+        let device = V4l2Device::open()?;
+        let mut video: Box<dyn VideoPort> = Box::new(device);
+        let capabilities = video.querycap()?;
+        validate_capabilities(capabilities)?;
+        let allocator: Arc<dyn BufferAllocator> = Arc::new(IonAllocator::new(pool));
+        Ok(Self::from_ready(video, isp, allocator, diagnostics))
+    }
+
+    pub fn sensor_resolution(&self) -> Result<Resolution, ViError> {
+        let mut state = self.lock()?;
+        state.take_deferred_error()?;
+        let (width, height) = state.video.cropcap_bounds()?;
+        if width == 0 || height == 0 {
+            return Err(ViError::InvalidSensorResolution { width, height });
+        }
+        Ok(Resolution { width, height })
+    }
+
+    pub fn set_channel_attr(&mut self, attr: ChannelAttr) -> Result<(), ViError> {
+        let mut state = self.lock()?;
+        state.take_deferred_error()?;
+        if state.active {
+            return Err(ViError::CaptureActive);
+        }
+        let (sensor_width, sensor_height) = state.video.cropcap_bounds()?;
+        if sensor_width == 0 || sensor_height == 0 {
+            return Err(ViError::InvalidSensorResolution {
+                width: sensor_width,
+                height: sensor_height,
+            });
+        }
+        let sensor = Resolution {
+            width: sensor_width,
+            height: sensor_height,
+        };
+        let normalized = attr.normalize(sensor)?;
+        if state.three_d_nr.is_none() {
+            let layout = three_d_nr_layout();
+            let buffer = state.allocator.alloc(layout.bytes)?;
+            let reference = three_d_nr_ref(buffer.phys(), &layout)?;
+            state.isp.set_3d_nr_ref(&reference)?;
+            state.three_d_nr = Some(buffer);
+        }
+        state.video.set_crop(
+            normalized.crop.left,
+            normalized.crop.top,
+            normalized.crop.width,
+            normalized.crop.height,
+        )?;
+        state
+            .video
+            .set_main_format(normalized.main.width, normalized.main.height)?;
+        state
+            .video
+            .set_sub_format(normalized.sub.width, normalized.sub.height)?;
+        let layout = buffer_layout(normalized.main, normalized.sub, sensor)?;
+        state.attr = Some(normalized);
+        state.layout = Some(layout);
+        Ok(())
+    }
+
+    pub fn capture_on(&mut self) -> Result<(), ViError> {
+        let mut state = self.lock()?;
+        state.take_deferred_error()?;
+        if state.active {
+            return Ok(());
+        }
+        if state.attr.is_none() || state.layout.is_none() {
+            return Err(ViError::NotConfigured);
+        }
+        state.ensure_buffers()?;
+        state.video.request_buffers(NUM_SLOTS as u32)?;
+        for slot in 0..NUM_SLOTS {
+            if let Err(error) = state.queue_slot(slot) {
+                state.slots = [SlotState::Idle; NUM_SLOTS];
+                return Err(error);
+            }
+        }
+        state.video.stream_on()?;
+        state.active = true;
+        let deadline = Instant::now()
+            .checked_add(CAPTURE_ON_WARMUP_TIMEOUT)
+            .ok_or(ViError::InvalidGeometry("warmup deadline overflow"))?;
+        for _ in 0..WARMUP_ON_STREAMON {
+            let buffer = match state.dequeue_frame(deadline, CAPTURE_ON_WARMUP_TIMEOUT, false) {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    state.abort_capture();
+                    return Err(error);
+                }
+            };
+            if let Err(error) = state.requeue_buffer(&buffer) {
+                state.abort_capture();
+                return Err(error);
+            }
+        }
+        state.drop_remaining = WARMUP_IN_GET;
+        Ok(())
+    }
+
+    pub fn capture_off(&mut self) -> Result<(), ViError> {
+        let mut state = self.lock()?;
+        state.take_deferred_error()?;
+        if state.leased_count > 0 {
+            return Err(ViError::FramesOutstanding);
+        }
+        if !state.active {
+            return Ok(());
+        }
+        state.video.stream_off()?;
+        state.active = false;
+        state.drop_remaining = 0;
+        state.slots = [SlotState::Idle; NUM_SLOTS];
+        Ok(())
+    }
+
+    pub fn get_frame(&mut self, timeout: Duration) -> Result<ViFrame, ViError> {
+        let mut state = self.lock()?;
+        state.take_deferred_error()?;
+        if !state.active {
+            return Err(ViError::CaptureInactive);
+        }
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(ViError::Timeout(timeout))?;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(ViError::Timeout(timeout));
+            }
+            let buffer = state.dequeue_frame(deadline, timeout, true)?;
+            if state.drop_remaining > 0 {
+                state.drop_remaining -= 1;
+                state.requeue_buffer(&buffer)?;
+                continue;
+            }
+            let timestamp = timestamp_ms(buffer.timestamp_sec, buffer.timestamp_usec);
+            if timestamp == 0 {
+                state.requeue_buffer(&buffer)?;
+                continue;
+            }
+            let index = usize::try_from(buffer.index).map_err(|_| ViError::UnexpectedBuffer {
+                index: buffer.index,
+            })?;
+            let layout = state.layout.ok_or(ViError::NotConfigured)?;
+            let frame_buffer =
+                state
+                    .buffers
+                    .get(index)
+                    .cloned()
+                    .ok_or(ViError::UnexpectedBuffer {
+                        index: buffer.index,
+                    })?;
+            state.slots[index] = SlotState::Leased;
+            state.leased_count += 1;
+            let sequence = state.next_sequence;
+            return Ok(ViFrame::new(
+                Arc::clone(&self.shared),
+                index,
+                frame_buffer,
+                layout.main_len,
+                layout.sub_len,
+                timestamp,
+                sequence,
+            ));
+        }
+    }
+
+    pub fn isp_diagnostics(&self) -> &[IspDiagnostic] {
+        &self.diagnostics
+    }
+
+    fn from_ready(
+        video: Box<dyn VideoPort>,
+        isp: IspSession,
+        allocator: Arc<dyn BufferAllocator>,
+        diagnostics: Vec<IspDiagnostic>,
+    ) -> Self {
+        let state = CaptureState {
+            video,
+            isp,
+            allocator,
+            attr: None,
+            layout: None,
+            buffers: Vec::new(),
+            slots: [SlotState::Idle; NUM_SLOTS],
+            active: false,
+            closing: false,
+            drop_remaining: 0,
+            next_sequence: 0,
+            leased_count: 0,
+            three_d_nr: None,
+            deferred_error: None,
+        };
+        Self {
+            shared: Arc::new(ViShared {
+                state: Mutex::new(state),
+            }),
+            diagnostics,
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, CaptureState>, ViError> {
+        self.shared.state.lock().map_err(|_| ViError::LockPoisoned)
+    }
+}
+
+impl Drop for Vi {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.closing = true;
+            if state.leased_count == 0 {
+                state.finalize_close();
+            }
+        }
+    }
+}
+
+fn validate_capabilities(capabilities: u32) -> Result<(), ViError> {
+    if capabilities & V4L2_CAP_VIDEO_CAPTURE == 0 {
+        Err(ViError::UnsupportedDevice { capabilities })
+    } else {
+        Ok(())
+    }
+}
+
+fn timestamp_ms(seconds: i32, microseconds: i32) -> u64 {
+    if seconds < 0 || microseconds < 0 {
+        return 0;
+    }
+    u64::from(seconds as u32)
+        .saturating_mul(1000)
+        .saturating_add(u64::from(microseconds as u32) / 1000)
+}
+
+fn is_retryable(error: &ViError) -> bool {
+    match error {
+        ViError::V4l2 { source, .. } => {
+            matches!(
+                source.raw_os_error(),
+                Some(libc::EAGAIN) | Some(libc::EINTR)
+            ) || matches!(
+                source.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            )
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn open_with_ports(
+    cfg: &SensorCfg,
+    video: Box<dyn VideoPort>,
+    isp: Box<dyn crate::isp::IspPort>,
+    allocator: Arc<dyn BufferAllocator>,
+) -> Result<Vi, ViError> {
+    let (isp, diagnostics) = crate::isp::start(cfg, isp)?;
+    Ok(Vi::from_ready(video, isp, allocator, diagnostics))
 }
 
 #[cfg(test)]

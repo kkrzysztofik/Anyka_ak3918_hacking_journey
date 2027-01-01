@@ -5,9 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::modules::{
-    MODULE_COUNT, MODULE_HEADER_SIZE, MODULE_MAX_SIZE, MODULE_SPECS, SENSOR_MODULE_ID, spec,
-};
+use super::modules::{MODULE_COUNT, MODULE_HEADER_SIZE, MODULE_MAX_SIZE, SENSOR_MODULE_ID, spec};
 use super::{IspError, ModuleBlock, SensorCfg};
 
 const ISP_CFG_MAX_SIZE: usize = 160 * 1024;
@@ -191,8 +189,7 @@ pub(crate) fn parse_config(
         if version != 3 && version != 4 {
             return Err(IspError::UnsupportedVersion(version));
         }
-        let header_sensor_id =
-            u32::from_le_bytes([header[20], header[21], header[22], header[23]]);
+        let header_sensor_id = u32::from_le_bytes([header[20], header[21], header[22], header[23]]);
         let year = u16::from_le_bytes([header[24], header[25]]);
         let month = header[26];
         let day = header[27];
@@ -270,7 +267,9 @@ pub(crate) fn parse_config(
                     offset: pos,
                 });
             }
-            let summary = spec(expected).ok_or(IspError::UnknownModule { module_id: expected })?;
+            let summary = spec(expected).ok_or(IspError::UnknownModule {
+                module_id: expected,
+            })?;
             if version == 4 {
                 if len != summary.len {
                     return Err(IspError::ModuleLength {
