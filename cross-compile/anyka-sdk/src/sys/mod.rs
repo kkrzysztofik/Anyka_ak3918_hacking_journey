@@ -2,3 +2,4 @@
 
 pub mod ion;
 pub mod uio;
+pub(crate) mod v4l2;
