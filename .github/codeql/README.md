@@ -9,10 +9,10 @@ up on its own — it uses the languages and query suite chosen in **Settings →
 Code security → CodeQL analysis** — so nothing in `codeql-config.yml`
 currently affects a scan.
 
-It *can* be made live without switching to Advanced Setup: set the
-`github-codeql-config-file` repository property to this file's path, and
-Default Setup merges it with the configuration it generates. Absent that
-property the file is inert, which is the state today.
+The `github-codeql-config-file` repository property would make Default Setup
+read it, but repository properties are an organization feature: this repo is
+owned by a personal account and the properties API returns 404 for it. The
+file therefore only takes effect under Advanced Setup.
 
 The step that used to be documented here — "edit and re-save Default Setup so
 it picks up the config" — does not work. Do not re-add it.
@@ -38,8 +38,8 @@ first**. The order matters, and not because of double scanning: while Default
 Setup is enabled it disables CodeQL workflows and blocks their analysis
 uploads, so the renamed workflow would run and then fail to publish results.
 
-Setting the `github-codeql-config-file` property (above) is the lighter way to
-get the same exclusions, and is worth trying before this.
+The C/C++ job needs this since `cross-compile/anyka-sdk/third_party/vo-aacenc`
+was added: it went from about 2 minutes to hanging in the analysis step.
 
-Worth doing only if vendor-path noise (e.g. `cross-compile/anyka_reference/**`)
+Otherwise, worth doing only if vendor-path noise (e.g. `cross-compile/anyka_reference/**`)
 comes back in volume; one-off vendor alerts are cheaper to dismiss.

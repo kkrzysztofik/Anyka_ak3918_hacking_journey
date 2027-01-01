@@ -462,24 +462,57 @@ fn test_h264_encoder_overflow_penalty_decays() {
 
 #[test]
 fn test_h264_encoder_level_covers_stream() {
-    let rc = |fps_num, bitrate| RcConfig {
-        fps_num,
-        bitrate,
-        ..cbr_rc_config()
+    let level = |width, height, level_idc, fps_num, bitrate| {
+        let video = EncoderConfig {
+            width,
+            height,
+            level_idc,
+            ..EncoderConfig::default()
+        };
+        let rc = RcConfig {
+            fps_num,
+            bitrate,
+            ..cbr_rc_config()
+        };
+        H264Encoder::new(video, rc).map(|mut enc| encoded_job(&mut enc).header()[7])
     };
-    assert_eq!(level_for(640, 360, &rc(25, 512_000)), 30);
-    assert_eq!(level_for(1280, 720, &rc(30, 2_000_000)), 31);
-    assert_eq!(level_for(1280, 720, &rc(31, 2_000_000)), 32);
-    assert_eq!(level_for(1280, 720, &rc(25, 15_000_000)), 32);
-    assert_eq!(level_for(1280, 1024, &rc(25, 2_000_000)), 32);
-    assert_eq!(level_for(1280, 720, &rc(1_000, 2_000_000)), 52);
+    for (width, height, requested, fps, bitrate, expected) in [
+        (640, 360, 0, 25, 512_000, 30),
+        (1280, 720, 0, 30, 2_000_000, 31),
+        (1280, 720, 0, 31, 2_000_000, 32),
+        (1280, 720, 0, 25, 15_000_000, 32),
+        (1280, 1024, 0, 25, 2_000_000, 32),
+        (1280, 720, 40, 25, 2_000_000, 40),
+        (320, 240, 13, 25, 512_000, 13),
+    ] {
+        let actual = level(width, height, requested, fps, bitrate).expect("level fits");
+        assert_eq!(actual, expected, "{width}x{height}@{fps} {bitrate}");
+    }
+    for (requested, fps, bitrate) in [
+        (30, 25, 2_000_000),
+        (31, 31, 2_000_000),
+        (31, 25, 15_000_000),
+        (33, 25, 2_000_000),
+        (0, 1_000, 2_000_000),
+    ] {
+        assert!(matches!(
+            level(1280, 720, requested, fps, bitrate),
+            Err(EncoderError::InvalidConfig)
+        ));
+    }
 
     let video = EncoderConfig {
-        level_idc: 40,
+        level_idc: 31,
         ..EncoderConfig::default()
     };
     let mut enc = H264Encoder::new(video, cbr_rc_config()).expect("encoder");
-    assert_eq!(encoded_job(&mut enc).header()[7], 40);
+    assert!(matches!(
+        enc.reconfigure(RcConfig {
+            fps_num: 60,
+            ..cbr_rc_config()
+        }),
+        Err(EncoderError::InvalidConfig)
+    ));
 }
 
 #[test]

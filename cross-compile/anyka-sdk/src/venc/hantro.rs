@@ -250,8 +250,17 @@ impl HantroSession {
         &self.encoder
     }
 
-    pub fn encoder_mut(&mut self) -> &mut H264Encoder {
-        &mut self.encoder
+    // No `encoder_mut`: replacing the encoder with one for another resolution
+    // would leave `scratch` and `input_bytes` too small for its DMA.
+
+    /// Code the next frame as an IDR.
+    pub fn request_intra(&mut self) {
+        self.encoder.request_intra();
+    }
+
+    /// Change rate control from the next frame on; the geometry is fixed.
+    pub fn reconfigure(&mut self, rc_cfg: RcConfig) -> Result<(), HantroError> {
+        Ok(self.encoder.reconfigure(rc_cfg)?)
     }
 
     pub fn scratch(&self) -> &IonBuffer {

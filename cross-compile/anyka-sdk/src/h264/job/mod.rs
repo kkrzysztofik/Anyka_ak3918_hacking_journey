@@ -39,7 +39,8 @@ pub struct EncoderConfig {
     /// PPS pic_init_qp_minus26 is derived from this constant QP.
     pub pps_qp: u32,
     /// H.264 level times ten; 0 picks the lowest level from 3.0 up that fits
-    /// the picture size, frame rate and bitrate.
+    /// the picture size, frame rate and bitrate. An explicit level that does
+    /// not fit them is rejected.
     pub level_idc: u32,
     pub profile: H264Profile,
     /// Emit VUI timing from the rate-control frame rate.
@@ -139,6 +140,7 @@ impl H264Encoder {
         let (coded_width, coded_height) = coded_size(&video);
         let rc_cfg = normalize_rc(&video, rc_cfg);
         let rc = Rc::new(rc_cfg)?;
+        level_for(&video, &rc_cfg)?;
         let frames = FrameStores::new(0, coded_width, coded_height)?;
         let nal_offset = frames_bytes(coded_width, coded_height);
         let nal_bytes = nal_bytes_for(coded_height);
@@ -188,6 +190,7 @@ impl H264Encoder {
     pub fn reconfigure(&mut self, rc_cfg: RcConfig) -> Result<(), EncoderError> {
         let cfg = normalize_rc(&self.video, rc_cfg);
         Rc::new(cfg)?;
+        level_for(&self.video, &cfg)?;
         self.rc_cfg = cfg;
         self.gop.gop = cfg.gop_len;
         self.rc_dirty = true;
@@ -356,10 +359,7 @@ impl H264Encoder {
     fn build_header(&self, out: &mut [u8; HEADER_MAX]) -> Result<usize, EncoderError> {
         let (width, height) = coded_size(&self.video);
         let mut sps = Sps {
-            level_idc: match self.video.level_idc {
-                0 => level_for(width, height, &self.rc_cfg),
-                level => level,
-            },
+            level_idc: level_for(&self.video, &self.rc_cfg)?,
             constraint_set1: self.video.profile != H264Profile::Baseline,
             ..Sps::default()
         };
@@ -408,35 +408,47 @@ fn validate_video(video: &EncoderConfig) -> Result<(), EncoderError> {
     Ok(())
 }
 
-/// Lowest level whose Table A-1 limits cover the stream, starting at the
-/// reference driver's 3.0.
-fn level_for(width: u32, height: u32, rc: &RcConfig) -> u32 {
+/// The configured level, or the lowest one from the reference driver's 3.0 up,
+/// whose Table A-1 limits cover the stream.
+fn level_for(video: &EncoderConfig, rc: &RcConfig) -> Result<u32, EncoderError> {
     // (level_idc, macroblocks per second, macroblocks per frame, bits per second)
-    const LEVELS: [(u32, u64, u64, u32); 7] = [
+    const LEVELS: [(u32, u64, u64, u32); 16] = [
+        (10, 1_485, 99, 64_000),
+        (11, 3_000, 396, 192_000),
+        (12, 6_000, 396, 384_000),
+        (13, 11_880, 396, 768_000),
+        (20, 11_880, 396, 2_000_000),
+        (21, 19_800, 792, 4_000_000),
+        (22, 20_250, 1_620, 4_000_000),
         (30, 40_500, 1_620, 10_000_000),
         (31, 108_000, 3_600, 14_000_000),
         (32, 216_000, 5_120, 20_000_000),
         (40, 245_760, 8_192, 20_000_000),
+        (41, 245_760, 8_192, 50_000_000),
         (42, 522_240, 8_704, 50_000_000),
         (50, 589_824, 22_080, 135_000_000),
         (51, 983_040, 36_864, 240_000_000),
+        (52, 2_073_600, 36_864, 240_000_000),
     ];
-    let (cols, rows) = (
-        u64::from(width.div_ceil(16)),
-        u64::from(height.div_ceil(16)),
-    );
+    let cols = u64::from(video.width.div_ceil(16));
+    let rows = u64::from(video.height.div_ceil(16));
     let frame = cols * rows;
     let rate = (frame * u64::from(rc.fps_num)).div_ceil(u64::from(rc.fps_den));
     let longest = cols.max(rows);
     LEVELS
         .iter()
+        .filter(|level| match video.level_idc {
+            0 => level.0 >= 30,
+            wanted => level.0 == wanted,
+        })
         .find(|&&(_, max_rate, max_frame, max_bits)| {
             rate <= max_rate
                 && frame <= max_frame
                 && longest * longest <= 8 * max_frame
                 && rc.bitrate <= max_bits
         })
-        .map_or(52, |level| level.0)
+        .map(|level| level.0)
+        .ok_or(EncoderError::InvalidConfig)
 }
 
 fn normalize_rc(video: &EncoderConfig, mut rc_cfg: RcConfig) -> RcConfig {

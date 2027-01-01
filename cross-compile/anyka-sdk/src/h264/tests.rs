@@ -52,6 +52,17 @@ fn test_h264_bitwriter_put_bits_and_overflow() {
 }
 
 #[test]
+fn test_h264_rbsp_trailing_terminates_after_overflow() {
+    let mut buf = [0u8; 4];
+    let mut writer = BitWriter::new(&mut buf);
+    writer.put(1, 1);
+    writer.put(32, 0);
+    writer.rbsp_trailing();
+    assert!(writer.overflowed());
+    assert_eq!(writer.len(), 0);
+}
+
+#[test]
 fn test_h264_escape_rbsp_inserts_emulation_prevention() {
     let mut out = [0u8; 16];
     let n = escape_rbsp(&[0, 0, 0, 0], &mut out).expect("escape should fit");

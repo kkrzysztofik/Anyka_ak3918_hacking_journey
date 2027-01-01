@@ -163,6 +163,26 @@ fn test_rc_rejects_invalid_configs() {
 }
 
 #[test]
+fn test_rc_rejects_values_that_overflow_fixed_point() {
+    let with_delta = |intra_qp_delta| RcConfig {
+        intra_qp_delta,
+        ..cbr_config()
+    };
+    for delta in [-51, 51] {
+        let mut rc = Rc::new(with_delta(delta)).expect("in range");
+        rc.before(true, &mut RcFrame::default());
+    }
+    for delta in [-52, 52, i32::MIN, i32::MAX] {
+        assert!(Rc::new(with_delta(delta)).is_err(), "delta {delta}");
+    }
+    let huge_bucket = RcConfig {
+        bucket_size: u32::MAX,
+        ..cbr_config()
+    };
+    assert!(Rc::new(huge_bucket).is_err());
+}
+
+#[test]
 fn test_rc_cbr_mad_trace_matches_reference() {
     let mut rc = Rc::new(cbr_config()).expect("valid config");
     assert_eq!(rc.mb_rows, 45);

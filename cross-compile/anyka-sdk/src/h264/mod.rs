@@ -117,7 +117,8 @@ impl<'a> BitWriter<'a> {
 
     pub fn rbsp_trailing(&mut self) {
         self.put1(true);
-        while self.bit & 7 != 0 {
+        // After an overflow `put1` no longer advances `bit`.
+        while !self.overflow && self.bit & 7 != 0 {
             self.put1(false);
         }
     }

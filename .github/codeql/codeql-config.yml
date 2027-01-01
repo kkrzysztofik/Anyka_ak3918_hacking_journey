@@ -5,6 +5,7 @@ name: "CodeQL Configuration"
 
 paths-ignore:
   - "cross-compile/anyka_reference/**"
+  - "cross-compile/anyka-sdk/third_party/**"
   - "cross-compile/xiu/**"
   - "toolchain/**"
   - "orig/**"

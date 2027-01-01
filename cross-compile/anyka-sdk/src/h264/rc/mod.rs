@@ -445,6 +445,7 @@ impl Rc {
             || cfg.qp_max > RC_QP_MAX
             || cfg.fixed_i_qp > RC_QP_MAX
             || cfg.fixed_p_qp > RC_QP_MAX
+            || cfg.intra_qp_delta.unsigned_abs() > RC_QP_MAX
             || !(-8..=7).contains(&cfg.mad_qp_delta)
             || cfg.mad_threshold > 63
         {
@@ -462,6 +463,10 @@ impl Rc {
         } else {
             cfg.bitrate
         };
+        // The bucket level is tracked as i32.
+        if i32::try_from(bucket_size).is_err() {
+            return Err(RcError::InvalidConfig);
+        }
         let credit = bits_per_pic
             .saturating_mul(RC_CREDIT_FRAMES)
             .min(bucket_size);
