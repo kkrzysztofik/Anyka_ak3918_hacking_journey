@@ -341,6 +341,21 @@ impl Rc {
         }
         self.last_qp_q8 = self.prev_qp_q8[idx];
 
+        self.learn_complexity(intra, result);
+        if intra {
+            self.intra_hold = 1;
+        }
+
+        self.update_bucket(intra, result.bits);
+        if !intra {
+            self.adapt_mb_stage(result);
+        }
+    }
+
+    /// Fold a completed frame into the complexity estimate, unless it was
+    /// skipped or follows a QP step or an intra frame.
+    fn learn_complexity(&mut self, intra: bool, result: &RcResult) {
+        let idx = usize::from(intra);
         let mut learn = result.bits > if intra { 0 } else { self.skip_bits };
         if !intra {
             self.quiet = !learn;
@@ -364,14 +379,13 @@ impl Rc {
             }
             self.have[idx] = true;
         }
+    }
 
-        if intra {
-            self.intra_hold = 1;
-        }
-
+    /// Charge a frame to the leaky bucket, spreading intra cost over the GOP.
+    fn update_bucket(&mut self, intra: bool, bits: u32) {
         let budget = self.frame_budget(intra);
         let drift = if intra {
-            let d = i64::from(self.bucket) + i64::from(result.bits) - i64::from(budget)
+            let d = i64::from(self.bucket) + i64::from(bits) - i64::from(budget)
                 + i64::from(self.gop_credit);
             self.gop_credit = if budget > self.bits_per_pic {
                 (budget - self.bits_per_pic) as i32
@@ -389,12 +403,15 @@ impl Rc {
             } else {
                 pay = 0;
             }
-            i64::from(self.bucket) + i64::from(result.bits) - (i64::from(self.bits_per_pic) - pay)
+            i64::from(self.bucket) + i64::from(bits) - (i64::from(self.bits_per_pic) - pay)
         };
         let drift = drift.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         self.bucket = clamp_i32(drift, -(self.credit as i32), self.bucket_size as i32);
+    }
 
-        if !intra && result.rlc_div4 != 0 {
+    /// Track bits per codeword and the MAD threshold from an inter frame.
+    fn adapt_mb_stage(&mut self, result: &RcResult) {
+        if result.rlc_div4 != 0 {
             let q8 = rc_mul_div(result.bits, RC_Q8 as u32, result.rlc_div4.saturating_mul(4));
             if q8 != 0 {
                 let updated =
@@ -403,7 +420,7 @@ impl Rc {
             }
         }
 
-        if !intra && self.cfg.mb_rc == MbRcMode::Mad && self.cfg.mad_adapt {
+        if self.cfg.mb_rc == MbRcMode::Mad && self.cfg.mad_adapt {
             if u64::from(result.mad_under) * 4 < u64::from(result.mb_count) {
                 if self.mad_threshold < RC_MAD_MAX {
                     self.mad_threshold += 1;
