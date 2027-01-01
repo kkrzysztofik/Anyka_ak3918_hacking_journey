@@ -331,8 +331,18 @@ impl V4l2Device {
         if result == 0 {
             return Ok(false);
         }
-        Ok(pollfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0)
+        poll_ready(pollfd.revents)
     }
+}
+
+fn poll_ready(revents: i16) -> Result<bool, V4l2Error> {
+    if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        return Err(V4l2Error::Ioctl {
+            operation: "poll",
+            source: io::Error::from_raw_os_error(libc::EIO),
+        });
+    }
+    Ok(revents & libc::POLLIN != 0)
 }
 
 fn should_retry_ioctl(error: &io::Error) -> bool {

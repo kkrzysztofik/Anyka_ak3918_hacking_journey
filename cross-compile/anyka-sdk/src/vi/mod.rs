@@ -254,7 +254,8 @@ pub(crate) fn three_d_nr_layout() -> ThreeDnrLayout {
     let pixels = THREE_D_NR_WIDTH * THREE_D_NR_HEIGHT;
     // Shipped libplat_vi.so isp_3D_NR_create allocates 3*w*h with a 2*w*h Y
     // plane and w*h/2 U and V planes; the repository C source is a smaller
-    // variant. Match the binary the camera actually runs.
+    // variant. Match the binary the camera actually runs; the committed
+    // disassembly is in docs/reference/anyka-codec-deep-dive.md.
     let y_len = pixels * 2;
     let chroma_len = pixels / 2;
     let u_offset = y_len;
@@ -297,6 +298,8 @@ const WARMUP_ON_STREAMON: usize = 4;
 const WARMUP_IN_GET: u8 = 3;
 const CAPTURE_ON_WARMUP_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_SLICE: Duration = Duration::from_millis(5);
+// On ARMv5TE any yield can cost a scheduler quantum (~12 ms), so these are
+// polling bounds, not millisecond-latency promises.
 const POLL_SLEEP: Duration = Duration::from_millis(1);
 
 pub(crate) trait VideoPort: Send {
@@ -361,9 +364,14 @@ impl VideoPort for V4l2Device {
 
 pub(crate) trait DmaBuffer: Send + Sync {
     fn phys(&self) -> u32;
-    fn userptr(&self) -> u32;
+    fn userptr(&self) -> Result<u32, ViError>;
     fn byte_len(&self) -> usize;
     fn bytes(&self) -> &[u8];
+}
+
+fn userptr_from_address(address: usize) -> Result<u32, ViError> {
+    u32::try_from(address)
+        .map_err(|_| ViError::InvalidGeometry("capture buffer address exceeds 32 bits"))
 }
 
 impl DmaBuffer for IonBuffer {
@@ -371,8 +379,8 @@ impl DmaBuffer for IonBuffer {
         IonBuffer::phys(self)
     }
 
-    fn userptr(&self) -> u32 {
-        self.bytes().as_ptr() as usize as u32
+    fn userptr(&self) -> Result<u32, ViError> {
+        userptr_from_address(self.bytes().as_ptr() as usize)
     }
 
     fn byte_len(&self) -> usize {
@@ -412,6 +420,8 @@ enum SlotState {
     Leased,
 }
 
+// Field order is drop order: close the V4L2/ISP handles before returning any
+// backing DMA buffers to the ION pool. Keep buffers after `video` and `isp`.
 struct CaptureState {
     video: Box<dyn VideoPort>,
     isp: IspSession,
@@ -452,6 +462,15 @@ impl CaptureState {
         Ok(())
     }
 
+    fn note_lost_slot(&mut self, slot: usize) {
+        if let Some(state) = self.slots.get_mut(slot) {
+            *state = SlotState::Idle;
+            if !self.pending_requeue.contains(&slot) {
+                self.pending_requeue.push(slot);
+            }
+        }
+    }
+
     fn ensure_buffers(&mut self) -> Result<(), ViError> {
         let layout = self.layout.ok_or(ViError::NotConfigured)?;
         if self.buffers.is_empty() {
@@ -490,7 +509,7 @@ impl CaptureState {
                 .ok_or(ViError::UnexpectedBuffer { index })?;
             let length = u32::try_from(buffer.byte_len())
                 .map_err(|_| ViError::InvalidGeometry("capture buffer exceeds 32-bit length"))?;
-            (buffer.userptr(), length)
+            (buffer.userptr()?, length)
         };
         self.video.queue_buffer(index, userptr, length)?;
         *self
@@ -511,7 +530,7 @@ impl CaptureState {
             .get(slot)
             .ok_or(ViError::UnexpectedBuffer { index })?;
         if self.slots.get(slot).copied() != Some(SlotState::Queued)
-            || buffer.userptr != stored.userptr()
+            || buffer.userptr != stored.userptr()?
         {
             return Err(ViError::UnexpectedBuffer { index });
         }
@@ -528,18 +547,13 @@ impl CaptureState {
                 .ok_or(ViError::UnexpectedBuffer { index })?;
             let length = u32::try_from(stored.byte_len())
                 .map_err(|_| ViError::InvalidGeometry("capture buffer exceeds 32-bit length"))?;
-            (stored.userptr(), length)
+            (stored.userptr()?, length)
         };
         if buffer.userptr != expected_userptr {
             return Err(ViError::UnexpectedBuffer { index });
         }
         if let Err(error) = self.video.queue_buffer(index, expected_userptr, length) {
-            if let Some(state) = self.slots.get_mut(slot) {
-                *state = SlotState::Idle;
-            }
-            if !self.pending_requeue.contains(&slot) {
-                self.pending_requeue.push(slot);
-            }
+            self.note_lost_slot(slot);
             return Err(error);
         }
         if let Some(state) = self.slots.get_mut(slot) {
@@ -565,6 +579,7 @@ impl CaptureState {
                 }
                 return Ok(buffer);
             }
+            std::thread::sleep(POLL_SLEEP);
         }
     }
 
@@ -582,13 +597,19 @@ impl CaptureState {
             Err(error) if is_retryable(&error) => return Ok(None),
             Err(error) => return Err(error),
         };
-        self.validate_buffer(&buffer)?;
+        if let Err(error) = self.validate_buffer(&buffer) {
+            if let Ok(slot) = usize::try_from(buffer.index) {
+                self.note_lost_slot(slot);
+            }
+            return Err(error);
+        }
         Ok(Some(buffer))
     }
 
     fn abort_capture(&mut self) {
+        // The camera driver rejects REQBUFS(0) with EINVAL; the next capture_on
+        // re-requests four buffers, matching the vendor path.
         let _ = self.video.stream_off();
-        let _ = self.video.request_buffers(0);
         self.active = false;
         self.drop_remaining = 0;
         self.slots = [SlotState::Idle; NUM_SLOTS];
@@ -643,12 +664,7 @@ impl ViShared {
             match state.queue_slot(slot) {
                 Ok(()) => {}
                 Err(error) => {
-                    if let Some(slot_state) = state.slots.get_mut(slot) {
-                        *slot_state = SlotState::Idle;
-                    }
-                    if !state.pending_requeue.contains(&slot) {
-                        state.pending_requeue.push(slot);
-                    }
+                    state.note_lost_slot(slot);
                     state.deferred_error = Some(error);
                 }
             }
@@ -789,10 +805,13 @@ impl Vi {
         if !state.active {
             return Ok(());
         }
+        // The shipped driver returns EINVAL for REQBUFS(0); initialise a fresh
+        // request for four buffers on the next capture_on, as the vendor does.
         state.video.stream_off()?;
         state.active = false;
         state.drop_remaining = 0;
         state.slots = [SlotState::Idle; NUM_SLOTS];
+        state.pending_requeue.clear();
         Ok(())
     }
 
@@ -843,7 +862,12 @@ impl Vi {
                     .ok_or(ViError::UnexpectedBuffer {
                         index: buffer.index,
                     })?;
-            state.slots[index] = SlotState::Leased;
+            *state
+                .slots
+                .get_mut(index)
+                .ok_or(ViError::UnexpectedBuffer {
+                    index: buffer.index,
+                })? = SlotState::Leased;
             state.leased_count += 1;
             let sequence = state.next_sequence;
             return Ok(ViFrame::new(

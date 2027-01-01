@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Capture real sensor frames through the Rust VI/ISP path.
 //!
-//! Usage: vi_probe [config_path] [frames] [cycles]
+//! Usage: vi_probe [config_path] [frames] [cycles] [restarts]
 
 use std::env;
 use std::error::Error;
@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyka_sdk::isp::SensorCfg;
 use anyka_sdk::sys::ion::IonPool;
-use anyka_sdk::vi::{ChannelAttr, Rect, Resolution, Vi};
+use anyka_sdk::vi::{ChannelAttr, Rect, Resolution, Vi, ViFrame};
 
 #[derive(Debug)]
 struct ProbeError(String);
@@ -57,6 +57,71 @@ fn min_max(bytes: &[u8]) -> Option<(u8, u8)> {
     Some((min, max))
 }
 
+fn verify_frame(
+    frame: &ViFrame,
+    label: &str,
+    expected_main: u64,
+    expected_sub: u64,
+    previous: &mut Option<(u64, u64, u64, u64)>,
+) -> Result<(), Box<dyn Error>> {
+    if frame.main_len() as u64 != expected_main {
+        return fail(format!(
+            "{label}: main len {} != {expected_main}",
+            frame.main_len()
+        ));
+    }
+    if frame.sub_len() as u64 != expected_sub {
+        return fail(format!(
+            "{label}: sub len {} != {expected_sub}",
+            frame.sub_len()
+        ));
+    }
+    let main = frame.main();
+    let Some((min, max)) = min_max(main) else {
+        return fail(format!("{label}: empty main frame"));
+    };
+    if min == max {
+        return fail(format!("{label}: uniform main frame (all bytes {min})"));
+    }
+    let hash = fnv1a64(main);
+    let sub_bytes = frame.sub();
+    let Some((sub_min, sub_max)) = min_max(sub_bytes) else {
+        return fail(format!("{label}: empty sub frame"));
+    };
+    if sub_min == sub_max {
+        return fail(format!("{label}: uniform sub frame (all bytes {sub_min})"));
+    }
+    let sub_hash = fnv1a64(sub_bytes);
+    if let Some((previous_seq, previous_ts, previous_hash, previous_sub_hash)) = *previous {
+        if hash == previous_hash {
+            return fail(format!("{label}: stale main frame (hash 0x{hash:016x})"));
+        }
+        if sub_hash == previous_sub_hash {
+            return fail(format!("{label}: stale sub frame (hash 0x{sub_hash:016x})"));
+        }
+        if frame.seq() <= previous_seq {
+            return fail(format!(
+                "{label}: sequence did not increase ({} <= {previous_seq})",
+                frame.seq()
+            ));
+        }
+        if frame.timestamp_ms() <= previous_ts {
+            return fail(format!(
+                "{label}: timestamp did not increase ({} <= {previous_ts})",
+                frame.timestamp_ms()
+            ));
+        }
+    }
+    println!(
+        "{label}: seq={} ts_ms={} main_len={} sub_len={} main_hash=0x{hash:016x} main_min={min} main_max={max} sub_hash=0x{sub_hash:016x} sub_min={sub_min} sub_max={sub_max}",
+        frame.seq(),
+        frame.timestamp_ms(),
+        frame.main_len(),
+        frame.sub_len()
+    );
+    *previous = Some((frame.seq(), frame.timestamp_ms(), hash, sub_hash));
+    Ok(())
+}
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
     let config_path = args.next().unwrap_or_else(|| "/data/sensor".to_string());
@@ -67,6 +132,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let cycles = match args.next() {
         Some(value) => value.parse::<u32>()?,
         None => 1,
+    };
+    let restarts = match args.next() {
+        Some(value) => value.parse::<u32>()?,
+        None => 0,
     };
     if frames == 0 || cycles == 0 {
         return fail("frames and cycles must be greater than zero");
@@ -117,72 +186,28 @@ fn main() -> Result<(), Box<dyn Error>> {
                     frame.seq()
                 ));
             }
-            if frame.main_len() as u64 != expected_main {
-                return fail(format!(
-                    "cycle {cycle}: main len {} != {expected_main}",
-                    frame.main_len()
-                ));
-            }
-            if frame.sub_len() as u64 != expected_sub {
-                return fail(format!(
-                    "cycle {cycle}: sub len {} != {expected_sub}",
-                    frame.sub_len()
-                ));
-            }
-            let main = frame.main();
-            let Some((min, max)) = min_max(main) else {
-                return fail(format!("cycle {cycle}: empty main frame"));
-            };
-            if min == max {
-                return fail(format!(
-                    "cycle {cycle}: uniform main frame (all bytes {min})"
-                ));
-            }
-            let hash = fnv1a64(main);
-            let sub_bytes = frame.sub();
-            let Some((sub_min, sub_max)) = min_max(sub_bytes) else {
-                return fail(format!("cycle {cycle}: empty sub frame"));
-            };
-            if sub_min == sub_max {
-                return fail(format!(
-                    "cycle {cycle}: uniform sub frame (all bytes {sub_min})"
-                ));
-            }
-            let sub_hash = fnv1a64(sub_bytes);
-            if let Some((previous_seq, previous_ts, previous_hash, previous_sub_hash)) = previous {
-                if hash == previous_hash {
-                    return fail(format!(
-                        "cycle {cycle}: stale main frame (hash 0x{hash:016x})"
-                    ));
-                }
-                if sub_hash == previous_sub_hash {
-                    return fail(format!(
-                        "cycle {cycle}: stale sub frame (hash 0x{sub_hash:016x})"
-                    ));
-                }
-                if frame.seq() <= previous_seq {
-                    return fail(format!(
-                        "cycle {cycle}: sequence did not increase ({} <= {previous_seq})",
-                        frame.seq()
-                    ));
-                }
-                if frame.timestamp_ms() <= previous_ts {
-                    return fail(format!(
-                        "cycle {cycle}: timestamp did not increase ({} <= {previous_ts})",
-                        frame.timestamp_ms()
-                    ));
-                }
-            }
-            println!(
-                "cycle {cycle}: seq={} ts_ms={} main_len={} sub_len={} main_hash=0x{hash:016x} main_min={min} main_max={max} sub_hash=0x{sub_hash:016x} sub_min={sub_min} sub_max={sub_max}",
-                frame.seq(),
-                frame.timestamp_ms(),
-                frame.main_len(),
-                frame.sub_len()
-            );
-            previous = Some((frame.seq(), frame.timestamp_ms(), hash, sub_hash));
+            verify_frame(
+                &frame,
+                &format!("cycle {cycle}"),
+                expected_main,
+                expected_sub,
+                &mut previous,
+            )?;
         }
         vi.capture_off()?;
+        for restart in 0..restarts {
+            vi.capture_on()?;
+            let frame = vi.get_frame(Duration::from_secs(2))?;
+            verify_frame(
+                &frame,
+                &format!("cycle {cycle}: restart {restart}"),
+                expected_main,
+                expected_sub,
+                &mut previous,
+            )?;
+            drop(frame);
+            vi.capture_off()?;
+        }
         drop(vi);
         let free = pool.free_bytes();
         let capacity = pool.capacity();

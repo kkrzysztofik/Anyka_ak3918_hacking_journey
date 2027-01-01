@@ -25,8 +25,10 @@ fn test_v4l2_struct_sizes_and_offsets_match_arm_headers() {
     assert_eq!(offset_of!(V4l2Capability, capabilities), 84);
 }
 
+// These constants were independently recomputed from `_IOC(...)` and checked
+// against the ARM headers; this test pins them against accidental edits.
 #[test]
-fn test_v4l2_ioctl_numbers_match_arm_headers() {
+fn test_v4l2_ioctl_numbers_are_pinned() {
     assert_eq!(V4L2_BUF_TYPE_VIDEO_CAPTURE, 0x1);
     assert_eq!(V4L2_MEMORY_USERPTR, 0x2);
     assert_eq!(V4L2_FIELD_INTERLACED, 0x4);
@@ -72,4 +74,12 @@ fn test_v4l2_ioctl_retry_predicate_only_accepts_eintr() {
     assert!(!should_retry_ioctl(&io::Error::from_raw_os_error(
         libc::EINVAL
     )));
+}
+
+#[test]
+fn test_poll_ready_surfaces_poll_errors() {
+    assert!(poll_ready(libc::POLLIN).expect("readable"));
+    for revents in [libc::POLLERR, libc::POLLHUP, libc::POLLNVAL] {
+        assert!(poll_ready(revents).is_err(), "revents {revents:#x}");
+    }
 }

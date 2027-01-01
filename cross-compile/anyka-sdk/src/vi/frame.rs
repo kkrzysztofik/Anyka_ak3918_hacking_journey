@@ -52,11 +52,20 @@ impl ViFrame {
     }
 
     pub fn main(&self) -> &[u8] {
-        &self.lease.buffer.bytes()[..self.lease.main_len]
+        self.lease
+            .buffer
+            .bytes()
+            .get(..self.lease.main_len)
+            .unwrap_or(&[])
     }
 
     pub fn sub(&self) -> &[u8] {
-        &self.lease.buffer.bytes()[self.lease.main_len..self.lease.main_len + self.lease.sub_len]
+        self.lease
+            .buffer
+            .bytes()
+            .get(self.lease.main_len..)
+            .and_then(|rest| rest.get(..self.lease.sub_len))
+            .unwrap_or(&[])
     }
 
     pub fn main_len(&self) -> usize {

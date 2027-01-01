@@ -1,5 +1,5 @@
 use super::*;
-use crate::isp::modules::spec;
+use crate::isp::modules::GOLDEN_MODULE_SPECS;
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -70,29 +70,40 @@ impl IspPort for FakeIsp {
 }
 
 #[test]
+fn test_sensor_cfg_clone_shares_module_data() {
+    let cfg = fixture_cfg(4);
+    let clone = cfg.clone();
+    assert!(std::ptr::eq(
+        cfg.modules().as_ptr(),
+        clone.modules().as_ptr()
+    ));
+}
+
+#[test]
 fn test_isp_start_writes_modules_in_order_and_loads_sensor() {
     let cfg = fixture_cfg(4);
     let (fake, state) = FakeIsp::new();
     let (_session, diagnostics) = start(&cfg, Box::new(fake)).expect("start ISP");
     assert!(diagnostics.is_empty());
     let state = state.lock().expect("fake state");
-    let expected: Vec<ModuleCall> = cfg
-        .modules
-        .iter()
-        .flat_map(|module| {
-            let summary = spec(module.id).expect("module spec");
-            summary.writes.iter().map(move |write| {
-                let begin = usize::from(write.offset);
-                let end = begin + usize::from(write.len);
-                ModuleCall {
-                    command: write.command,
-                    payload: module.bytes[begin..end].to_vec(),
-                }
-            })
-        })
-        .collect();
+    let mut expected = Vec::new();
+    for (id, _len, writes) in GOLDEN_MODULE_SPECS {
+        let module = cfg
+            .modules()
+            .iter()
+            .find(|module| module.id == *id)
+            .expect("golden module");
+        for (command, offset, len) in *writes {
+            let begin = usize::from(*offset);
+            let end = begin + usize::from(*len);
+            expected.push(ModuleCall {
+                command: *command,
+                payload: module.bytes[begin..end].to_vec(),
+            });
+        }
+    }
     assert_eq!(state.writes, expected);
-    assert_eq!(state.sensor, vec![cfg.sensor_regs.clone()]);
+    assert_eq!(state.sensor, vec![cfg.sensor_regs().to_vec()]);
 }
 
 #[test]
@@ -132,8 +143,8 @@ fn test_isp_start_fails_on_sensor_load() {
 #[test]
 fn test_isp_start_zero_extends_v3_module() {
     let mut cfg = fixture_cfg(3);
-    cfg.modules[0].bytes.truncate(8);
-    let original_payload = cfg.modules[0].bytes[4..8].to_vec();
+    cfg.modules_mut()[0].bytes.truncate(8);
+    let original_payload = cfg.modules()[0].bytes[4..8].to_vec();
     let (fake, state) = FakeIsp::new();
     let (_session, diagnostics) = start(&cfg, Box::new(fake)).expect("start v3 ISP");
     assert!(diagnostics.is_empty());
@@ -152,11 +163,11 @@ fn test_isp_set_3d_nr_ref_uses_reference_command() {
     let (mut session, _) = start(&cfg, Box::new(fake)).expect("start ISP");
     let attr = Isp3dNrRef {
         y_addr: 0x8000_0000,
-        y_size: 1_843_200,
-        u_addr: 0x801c_2000,
-        u_size: 460_800,
-        v_addr: 0x8023_2800,
-        v_size: 460_800,
+        y_size: 2_457_600,
+        u_addr: 0x8025_8000,
+        u_size: 614_400,
+        v_addr: 0x802e_e000,
+        v_size: 614_400,
     };
     session.set_3d_nr_ref(&attr).expect("set 3d nr ref");
     assert_eq!(state.lock().expect("fake state").refs, vec![attr]);

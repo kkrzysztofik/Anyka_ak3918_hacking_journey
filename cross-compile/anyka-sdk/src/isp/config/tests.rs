@@ -53,6 +53,8 @@ fn subfile_with_modules(
     out.extend_from_slice(&SENSOR_MODULE_ID.to_le_bytes());
     out.extend_from_slice(&(sensor_regs.len() as u16).to_le_bytes());
     out.extend_from_slice(sensor_regs);
+    let total = out.len() as u32;
+    out[36..40].copy_from_slice(&total.to_le_bytes());
     out
 }
 
@@ -77,18 +79,6 @@ fn test_parse_config_selects_day_subfile() {
     }
     assert!(day.modules[0].bytes[4..].iter().all(|byte| *byte == 0xAA));
     assert_eq!(day.modules[1].bytes[4], 0xAA);
-    assert_eq!(day.sensor_regs, regs);
-}
-
-#[test]
-fn test_parse_config_selects_day_subfile_when_not_first() {
-    let regs = [0x11, 0x22, 0x33, 0x44];
-    let mut file = subfile(1, 4, 0xBB, &regs);
-    file.extend_from_slice(&subfile(0, 4, 0xAA, &regs));
-    let day = parse_config(&file, SENSOR_ID, STYLE_ID).expect("day config");
-    assert_eq!(day.version, 4);
-    assert_eq!(day.modules.len(), 24);
-    assert_eq!(day.modules[0].bytes[4], 0xAA);
     assert_eq!(day.sensor_regs, regs);
 }
 
@@ -260,6 +250,32 @@ fn test_candidate_matches_sensor_interface() {
     assert!(candidate_matches("mipi_2_isp_gc1084.conf", "mipi2"));
     assert!(!candidate_matches("not_isp.conf", "dvp"));
     assert!(!candidate_matches("isp_gc1084.txt", "dvp"));
+    assert!(!candidate_matches("backup_isp_gc1084.conf", "dvp"));
+    assert!(!candidate_matches("isp_gc1084.conf.bak", "dvp"));
+    assert!(!candidate_matches("mipi_3_isp_gc1084.conf", "mipi2"));
+}
+
+#[test]
+fn test_candidates_are_sorted_by_name() {
+    let ordered = sorted_candidate_paths(vec![
+        (
+            "mipi_2_isp_gc1084.conf".to_string(),
+            PathBuf::from("/b.conf"),
+        ),
+        ("isp_gc1084.conf".to_string(), PathBuf::from("/a.conf")),
+    ]);
+    assert_eq!(
+        ordered,
+        vec![PathBuf::from("/a.conf"), PathBuf::from("/b.conf")]
+    );
+}
+
+#[test]
+fn test_parse_style_id_is_a_raw_binary_byte() {
+    assert_eq!(parse_style_id(&[]), 0);
+    assert_eq!(parse_style_id(&[0]), 0);
+    assert_eq!(parse_style_id(&[1]), 1);
+    assert_eq!(parse_style_id(&[49]), 49);
 }
 
 #[test]
@@ -288,6 +304,36 @@ fn test_parse_config_selects_day_second_subfile() {
     file.extend_from_slice(&subfile(0, 4, 0xBB, &regs));
     let day = parse_config(&file, SENSOR_ID, STYLE_ID).expect("second-subfile day config");
     assert_eq!(day.modules[0].bytes[4], 0xBB);
+}
+
+#[test]
+fn test_parse_config_accepts_subfile_padding() {
+    let regs = [0x11, 0x22, 0x33, 0x44];
+    let mut file = subfile(0, 4, 0xAA, &regs);
+    let declared = (file.len() + 8) as u32;
+    file[36..40].copy_from_slice(&declared.to_le_bytes());
+    file.extend_from_slice(&[0x5A; 8]);
+    file.extend_from_slice(&subfile(1, 4, 0xBB, &regs));
+    let day = parse_config(&file, SENSOR_ID, STYLE_ID).expect("padded config");
+    assert_eq!(day.modules[0].bytes[4], 0xAA);
+}
+
+#[test]
+fn test_parse_config_rejects_short_subfile_length() {
+    let regs = [0x11, 0x22, 0x33, 0x44];
+    let mut file = subfile(0, 4, 0xAA, &regs);
+    let declared = (file.len() - 4) as u32;
+    file[36..40].copy_from_slice(&declared.to_le_bytes());
+    file.extend_from_slice(&subfile(1, 4, 0xBB, &regs));
+    let error = parse_config(&file, SENSOR_ID, STYLE_ID).expect_err("short subfile length");
+    assert!(matches!(
+        error,
+        IspError::InvalidSubfileLength {
+            offset: 0,
+            declared: value,
+            minimum: _
+        } if value == declared as usize
+    ));
 }
 
 #[test]

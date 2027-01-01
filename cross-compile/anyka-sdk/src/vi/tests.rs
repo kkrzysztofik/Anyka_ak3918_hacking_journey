@@ -275,8 +275,10 @@ struct VideoState {
     timestamp_overrides: VecDeque<(i32, i32)>,
     next_timestamp_ms: i64,
     poll_ready: bool,
+    poll_error: Option<i32>,
     fail_queue: Option<i32>,
     fail_crop: bool,
+    corrupt_userptr_once: bool,
     dequeue_count: usize,
 }
 
@@ -296,8 +298,10 @@ impl VideoState {
             timestamp_overrides: VecDeque::new(),
             next_timestamp_ms: 1000,
             poll_ready: true,
+            poll_error: None,
             fail_queue: None,
             fail_crop: false,
+            corrupt_userptr_once: false,
             dequeue_count: 0,
         }
     }
@@ -403,6 +407,12 @@ impl VideoPort for FakeVideo {
                 source: io::Error::from_raw_os_error(libc::EAGAIN),
             });
         };
+        let userptr = if state.corrupt_userptr_once {
+            state.corrupt_userptr_once = false;
+            userptr.wrapping_add(4)
+        } else {
+            userptr
+        };
         let (timestamp_sec, timestamp_usec) =
             if let Some(override_ts) = state.timestamp_overrides.pop_front() {
                 override_ts
@@ -433,6 +443,12 @@ impl VideoPort for FakeVideo {
 
     fn poll_readable(&mut self, _timeout: Duration) -> Result<bool, ViError> {
         let state = self.state.lock().expect("video");
+        if let Some(errno) = state.poll_error {
+            return Err(ViError::V4l2 {
+                operation: "poll",
+                source: io::Error::from_raw_os_error(errno),
+            });
+        }
         Ok(state.poll_ready && !state.queued.is_empty())
     }
 
@@ -460,8 +476,8 @@ impl DmaBuffer for FakeBuffer {
         self.phys
     }
 
-    fn userptr(&self) -> u32 {
-        self.userptr
+    fn userptr(&self) -> Result<u32, ViError> {
+        Ok(self.userptr)
     }
 
     fn byte_len(&self) -> usize {
@@ -721,7 +737,7 @@ fn test_capture_on_allocates_four_slots_and_drains_four_frames() {
         .expect("allocator")
         .buffers
         .iter()
-        .map(|buffer| buffer.userptr())
+        .map(|buffer| buffer.userptr().expect("userptr"))
         .collect();
     assert_eq!(userptrs.len(), 4);
     {
@@ -857,6 +873,7 @@ fn test_capture_off_rejects_outstanding_frames_and_restart_reuses_buffers() {
     assert_eq!(video_state.lock().expect("video").stream_off, 1);
     vi.capture_off().expect("second capture off");
     assert_eq!(video_state.lock().expect("video").stream_off, 1);
+    assert_eq!(video_state.lock().expect("video").request_counts, vec![4]);
     let allocations = allocator_state.lock().expect("allocator").allocations.len();
     let requests = video_state.lock().expect("video").request_counts.len();
     let queues = video_state.lock().expect("video").queue_calls.len();
@@ -868,6 +885,7 @@ fn test_capture_off_rejects_outstanding_frames_and_restart_reuses_buffers() {
     );
     {
         let video = video_state.lock().expect("video");
+        assert_eq!(video.request_counts, vec![4, 4]);
         assert_eq!(video.request_counts.len(), requests + 1);
         assert_eq!(video.queue_calls.len(), queues + 8);
         assert_eq!(video.stream_on, streams + 1);
@@ -945,7 +963,7 @@ fn test_capture_on_queue_failure_resets_driver() {
     }
     {
         let video = video_state.lock().expect("video");
-        assert_eq!(video.request_counts, vec![4, 0]);
+        assert_eq!(video.request_counts, vec![4]);
         assert_eq!(video.stream_on, 0);
         assert_eq!(video.stream_off, 1);
     }
@@ -953,7 +971,7 @@ fn test_capture_on_queue_failure_resets_driver() {
     vi.capture_on().expect("capture on after cleanup");
     assert_eq!(
         video_state.lock().expect("video").request_counts,
-        vec![4, 0, 4]
+        vec![4, 4]
     );
 }
 
@@ -1044,4 +1062,66 @@ fn test_capture_on_reports_allocation_failure() {
     let video = video_state.lock().expect("video");
     assert!(video.request_counts.is_empty());
     assert_eq!(video.stream_on, 0);
+}
+
+#[test]
+fn test_poll_error_is_reported_not_timed_out() {
+    let (mut vi, video_state, _allocator_state, _isp_state) = configured_session();
+    vi.capture_on().expect("capture on");
+    video_state.lock().expect("video").poll_error = Some(libc::EIO);
+    match vi.get_frame(Duration::from_secs(1)) {
+        Err(ViError::V4l2 { operation, source }) => {
+            assert_eq!(operation, "poll");
+            assert_eq!(source.raw_os_error(), Some(libc::EIO));
+        }
+        Err(other) => panic!("unexpected error: {other:?}"),
+        Ok(_) => panic!("poll error was masked by a frame"),
+    }
+}
+
+#[test]
+fn test_validate_failure_requeues_lost_slot_on_next_call() {
+    let (mut vi, video_state, _allocator_state, _isp_state) = configured_session();
+    vi.capture_on().expect("capture on");
+    video_state.lock().expect("video").clear_calls();
+    video_state.lock().expect("video").corrupt_userptr_once = true;
+    let index = match vi.get_frame(Duration::from_secs(1)) {
+        Err(ViError::UnexpectedBuffer { index }) => index,
+        Err(other) => panic!("unexpected error: {other:?}"),
+        Ok(_) => panic!("invalid buffer was accepted"),
+    };
+    assert_eq!(video_state.lock().expect("video").queue_calls.len(), 0);
+    let frame = vi
+        .get_frame(Duration::from_secs(1))
+        .expect("frame after retry");
+    assert!(
+        video_state
+            .lock()
+            .expect("video")
+            .queue_calls
+            .iter()
+            .any(|(slot, _, _)| *slot == index)
+    );
+    drop(frame);
+}
+
+fn assert_send_sync<T: Send + Sync>() {}
+
+#[test]
+fn test_vi_frame_is_send_and_sync() {
+    assert_send_sync::<ViFrame>();
+}
+
+#[test]
+fn test_userptr_address_overflow_is_rejected() {
+    assert_eq!(
+        super::userptr_from_address(0x7000_0000).expect("fits 32 bits"),
+        0x7000_0000
+    );
+    if usize::BITS > 32 {
+        assert!(matches!(
+            super::userptr_from_address(usize::MAX),
+            Err(ViError::InvalidGeometry(_))
+        ));
+    }
 }

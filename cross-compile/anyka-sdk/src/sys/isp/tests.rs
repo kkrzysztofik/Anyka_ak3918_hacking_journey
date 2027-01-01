@@ -2,8 +2,10 @@ use super::*;
 use std::mem::{offset_of, size_of};
 use std::path::Path;
 
+// Layout and commands were cross-checked against the ARM vendor headers;
+// this test pins the transcription against accidental edits.
 #[test]
-fn test_isp_device_layout_and_commands_match_arm_headers() {
+fn test_isp_device_layout_and_commands_are_pinned() {
     assert_eq!(size_of::<Isp3dNrRef>(), 24);
     assert_eq!(offset_of!(Isp3dNrRef, y_addr), 0);
     assert_eq!(offset_of!(Isp3dNrRef, y_size), 4);

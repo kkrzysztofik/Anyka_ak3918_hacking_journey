@@ -3,6 +3,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use thiserror::Error;
 
@@ -18,8 +19,8 @@ pub(crate) struct ModuleBlock {
     pub(crate) bytes: Vec<u8>,
 }
 
-#[derive(Debug, Clone)]
-pub struct SensorCfg {
+#[derive(Debug)]
+pub(crate) struct SensorCfgInner {
     pub(crate) source: PathBuf,
     pub(crate) version: u32,
     pub(crate) sensor_id: u32,
@@ -28,17 +29,62 @@ pub struct SensorCfg {
     pub(crate) sensor_regs: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SensorCfg {
+    inner: Arc<SensorCfgInner>,
+}
+
 impl SensorCfg {
+    pub(crate) fn from_parts(
+        source: PathBuf,
+        version: u32,
+        sensor_id: u32,
+        style_id: u8,
+        modules: Vec<ModuleBlock>,
+        sensor_regs: Vec<u8>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(SensorCfgInner {
+                source,
+                version,
+                sensor_id,
+                style_id,
+                modules,
+                sensor_regs,
+            }),
+        }
+    }
+
     pub fn source(&self) -> &Path {
-        &self.source
+        &self.inner.source
     }
 
     pub fn sensor_id(&self) -> u32 {
-        self.sensor_id
+        self.inner.sensor_id
     }
 
     pub fn style_id(&self) -> u8 {
-        self.style_id
+        self.inner.style_id
+    }
+
+    pub(crate) fn version(&self) -> u32 {
+        self.inner.version
+    }
+
+    pub(crate) fn modules(&self) -> &[ModuleBlock] {
+        &self.inner.modules
+    }
+
+    pub(crate) fn sensor_regs(&self) -> &[u8] {
+        &self.inner.sensor_regs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn modules_mut(&mut self) -> &mut [ModuleBlock] {
+        Arc::get_mut(&mut self.inner)
+            .expect("unique test config")
+            .modules
+            .as_mut_slice()
     }
 }
 
@@ -91,6 +137,14 @@ pub enum IspError {
     MissingDaySubfile,
     #[error("ISP config has fewer than two subfiles ({count})")]
     TooFewSubfiles { count: usize },
+    #[error(
+        "ISP config subfile at offset {offset} declares length {declared}, but its contents need {minimum}"
+    )]
+    InvalidSubfileLength {
+        offset: usize,
+        declared: usize,
+        minimum: usize,
+    },
     #[error("no matching ISP config file in {0}")]
     NoMatchingConfig(PathBuf),
     #[error("ISP device open failed for {path}: {source}")]
@@ -163,11 +217,12 @@ pub(crate) fn start(
     mut port: Box<dyn IspPort>,
 ) -> Result<(IspSession, Vec<IspDiagnostic>), IspError> {
     let mut diagnostics = Vec::new();
-    for module in &cfg.modules {
+    for module in cfg.modules() {
         let summary = modules::spec(module.id).ok_or(IspError::UnknownModule {
             module_id: module.id,
         })?;
-        let normalized = modules::normalize_module(module.id, &module.bytes, cfg.version, summary)?;
+        let normalized =
+            modules::normalize_module(module.id, &module.bytes, cfg.version(), summary)?;
         for write in summary.writes {
             let begin = usize::from(write.offset);
             let end =
@@ -192,7 +247,7 @@ pub(crate) fn start(
             }
         }
     }
-    port.load_sensor(&cfg.sensor_regs)
+    port.load_sensor(cfg.sensor_regs())
         .map_err(|source| IspError::Ioctl {
             operation: "AK_ISP_INIT_SENSOR_DEV",
             source,
@@ -220,14 +275,14 @@ pub(crate) fn fixture_cfg(version: u32) -> SensorCfg {
             }
         })
         .collect();
-    SensorCfg {
-        source: PathBuf::from("/test/isp.conf"),
+    SensorCfg::from_parts(
+        PathBuf::from("/test/isp.conf"),
         version,
-        sensor_id: 0x1084,
-        style_id: 0,
+        0x1084,
+        0,
         modules,
-        sensor_regs: vec![0x11; 32],
-    }
+        vec![0x11; 32],
+    )
 }
 
 #[cfg(test)]

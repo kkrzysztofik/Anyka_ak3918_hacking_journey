@@ -53,14 +53,19 @@ impl IspDevice {
     }
 
     fn ioctl_raw(&self, command: u32, argument: *mut c_void) -> io::Result<()> {
-        // SAFETY: the caller passes the argument layout required by the
-        // Anyka ISP ioctl, and the descriptor is live for the lifetime of self.
-        let result =
-            unsafe { libc::ioctl(self.file.as_raw_fd(), command as libc::c_ulong, argument) };
-        if result < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
+        loop {
+            // SAFETY: the caller passes the argument layout required by the
+            // Anyka ISP ioctl, and the descriptor is live for the lifetime of self.
+            let result =
+                unsafe { libc::ioctl(self.file.as_raw_fd(), command as libc::c_ulong, argument) };
+            if result >= 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
         }
     }
 

@@ -51,14 +51,14 @@ fn load_from_file(path: &Path, size: u64) -> Result<SensorCfg, IspError> {
         source,
     })?;
     let day = parse_config(&data, sensor_id, style_id)?;
-    Ok(SensorCfg {
-        source: path.to_path_buf(),
-        version: day.version,
+    Ok(SensorCfg::from_parts(
+        path.to_path_buf(),
+        day.version,
         sensor_id,
         style_id,
-        modules: day.modules,
-        sensor_regs: day.sensor_regs,
-    })
+        day.modules,
+        day.sensor_regs,
+    ))
 }
 
 fn load_from_directory(path: &Path) -> Result<SensorCfg, IspError> {
@@ -72,6 +72,7 @@ fn load_from_directory(path: &Path) -> Result<SensorCfg, IspError> {
         path: path.to_path_buf(),
         source,
     })?;
+    let mut candidates = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|source| IspError::ConfigIo {
             path: path.to_path_buf(),
@@ -85,10 +86,11 @@ fn load_from_directory(path: &Path) -> Result<SensorCfg, IspError> {
             continue;
         }
         let file_name = entry.file_name().to_string_lossy().into_owned();
-        if !candidate_matches(&file_name, sensor_if.trim()) {
-            continue;
+        if candidate_matches(&file_name, sensor_if.trim()) {
+            candidates.push((file_name, entry.path()));
         }
-        let candidate_path = entry.path();
+    }
+    for candidate_path in sorted_candidate_paths(candidates) {
         let metadata = fs::metadata(&candidate_path).map_err(|source| IspError::ConfigIo {
             path: candidate_path.clone(),
             source,
@@ -101,14 +103,14 @@ fn load_from_directory(path: &Path) -> Result<SensorCfg, IspError> {
             source,
         })?;
         if let Ok(day) = parse_config(&data, sensor_id, style_id) {
-            return Ok(SensorCfg {
-                source: candidate_path,
-                version: day.version,
+            return Ok(SensorCfg::from_parts(
+                candidate_path,
+                day.version,
                 sensor_id,
                 style_id,
-                modules: day.modules,
-                sensor_regs: day.sensor_regs,
-            });
+                day.modules,
+                day.sensor_regs,
+            ));
         }
     }
     Err(IspError::NoMatchingConfig(path.to_path_buf()))
@@ -141,13 +143,19 @@ fn read_sensor_id() -> Result<u32, IspError> {
 
 fn read_style_id() -> Result<u8, IspError> {
     match fs::read(STYLE_ID_PATH) {
-        Ok(bytes) => Ok(bytes.first().copied().unwrap_or(0)),
+        Ok(bytes) => Ok(parse_style_id(&bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
         Err(source) => Err(IspError::ConfigIo {
             path: PathBuf::from(STYLE_ID_PATH),
             source,
         }),
     }
+}
+
+// The vendor (isp_cfg_file.c:443-452) reads one raw byte with fread; the
+// styleId file is binary, not decimal text.
+fn parse_style_id(bytes: &[u8]) -> u8 {
+    bytes.first().copied().unwrap_or(0)
 }
 
 pub(crate) fn parse_sensor_id(text: &str) -> Option<u32> {
@@ -163,10 +171,15 @@ pub(crate) fn parse_sensor_id(text: &str) -> Option<u32> {
 }
 
 pub(crate) fn candidate_matches(file_name: &str, sensor_if: &str) -> bool {
-    let Some((_, tail)) = file_name.split_once("isp_") else {
+    let Some(base) = file_name.strip_suffix(".conf") else {
         return false;
     };
-    if !tail.contains(".conf") {
+    let valid_name = base
+        .strip_prefix("isp_")
+        .or_else(|| base.strip_prefix("mipi_1_isp_"))
+        .or_else(|| base.strip_prefix("mipi_2_isp_"))
+        .is_some_and(|rest| !rest.is_empty());
+    if !valid_name {
         return false;
     }
     if sensor_if.contains("mipi1") {
@@ -176,6 +189,11 @@ pub(crate) fn candidate_matches(file_name: &str, sensor_if: &str) -> bool {
     } else {
         !file_name.contains("mipi")
     }
+}
+
+fn sorted_candidate_paths(mut candidates: Vec<(String, PathBuf)>) -> Vec<PathBuf> {
+    candidates.sort_by(|left, right| left.0.cmp(&right.0));
+    candidates.into_iter().map(|(_, path)| path).collect()
 }
 
 pub(crate) fn parse_config(
@@ -212,6 +230,8 @@ pub(crate) fn parse_config(
         let second = header[30];
         let subfile_id = header[31];
         let header_style_id = header[32];
+        let subfile_len =
+            u32::from_le_bytes([header[36], header[37], header[38], header[39]]) as usize;
         if year < 1900 {
             return Err(IspError::InvalidHeaderField {
                 field: "year",
@@ -349,6 +369,25 @@ pub(crate) fn parse_config(
         }
         let sensor_regs = data[pos..sensor_data_end].to_vec();
         pos = sensor_data_end;
+        let consumed = pos - offset;
+        let next_offset = if subfile_len == 0 {
+            pos
+        } else {
+            if subfile_len < consumed {
+                return Err(IspError::InvalidSubfileLength {
+                    offset,
+                    declared: subfile_len,
+                    minimum: consumed,
+                });
+            }
+            let Some(end) = offset.checked_add(subfile_len) else {
+                return Err(IspError::Truncated { offset });
+            };
+            if end > data.len() {
+                return Err(IspError::Truncated { offset: pos });
+            }
+            end
+        };
         subfiles.push((
             subfile_id,
             DayConfig {
@@ -357,7 +396,7 @@ pub(crate) fn parse_config(
                 sensor_regs,
             },
         ));
-        offset = pos;
+        offset = next_offset;
     }
     if subfiles.len() < 2 {
         return Err(IspError::TooFewSubfiles {
