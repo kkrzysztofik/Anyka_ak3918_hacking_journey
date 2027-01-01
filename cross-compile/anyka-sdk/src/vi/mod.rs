@@ -773,8 +773,10 @@ impl Vi {
     ///
     /// Widths align to 32 pixels and heights to 8; bounds are validated against
     /// the sensor, and the sub channel is capped at 640x480. Must be called
-    /// while capture is inactive. On failure the previous configuration is
-    /// cleared so a later `capture_on` cannot use stale geometry.
+    /// while capture is inactive. A request that fails normalization is
+    /// rejected before changing the stored configuration; once hardware
+    /// configuration starts, the old configuration is cleared so a later
+    /// `capture_on` cannot use stale geometry if a later ioctl fails.
     pub fn set_channel_attr(&mut self, attr: ChannelAttr) -> Result<(), ViError> {
         let mut state = self.lock()?;
         state.begin_call()?;
