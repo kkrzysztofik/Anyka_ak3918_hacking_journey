@@ -25,8 +25,8 @@ fn stub(dir: &Path, name: &str, body: &str) -> PathBuf {
 struct Outcome {
     vendor_wifi_started: bool,
     rebooted: bool,
-    /// True when the vendor boot path was copied back over config.sh.
-    boot_path_restored: bool,
+    /// True when the next boot was asked to take the vendor path.
+    vendor_requested: bool,
     exit_ok: bool,
 }
 
@@ -40,7 +40,7 @@ struct Outcome {
 /// (with a bounded deadline) instead of a fixed sleep, so a loaded host cannot
 /// observe the background subshell mid-flight.
 ///
-/// `cp_fails` stubs `cp` to exit 1, exercising the restore-failure path.
+/// `marker_fails` makes the vendor-once marker unwritable.
 fn ifconfig_case_arms(ifconfig_addrs: &[Option<&str>]) -> String {
     ifconfig_addrs
         .iter()
@@ -57,7 +57,7 @@ fn ifconfig_case_arms(ifconfig_addrs: &[Option<&str>]) -> String {
 /// reboot side effects have settled (or the deadline expires).
 fn wait_until_deadman_settled(
     counter: &Path,
-    self_path: &Path,
+    vendor_once: &Path,
     reboot_marker: &Path,
     expected_ifconfig_calls: usize,
 ) -> usize {
@@ -70,10 +70,7 @@ fn wait_until_deadman_settled(
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(0);
-        let restored = fs::read_to_string(self_path)
-            .ok()
-            .map(|s| s.contains("VENDOR BOOT PATH"))
-            .unwrap_or(false);
+        let restored = vendor_once.exists();
         let rebooted = reboot_marker.exists();
         let state = (calls, restored, rebooted);
         let now = std::time::Instant::now();
@@ -124,7 +121,7 @@ fn run(
     ifconfig_addrs: &[Option<&str>],
     binary_present: bool,
     expected_ifconfig_calls: usize,
-    cp_fails: bool,
+    marker_fails: bool,
 ) -> Outcome {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dir = tmp.path();
@@ -133,9 +130,6 @@ fn run(
     stub(dir, "sleep", "exit 0");
     stub(dir, "telnetd", "exit 0");
     stub(dir, "sync", "exit 0");
-    if cp_fails {
-        stub(dir, "cp", "exit 1");
-    }
 
     // A counter file turns successive `ifconfig` calls into a scripted sequence.
     let counter = dir.join("ifconfig-calls");
@@ -164,11 +158,14 @@ fn run(
         &format!("touch '{}'", reboot_marker.display()),
     );
 
-    // The vendor boot path the deadman restores, and the file it overwrites.
+    // The vendor boot path the deadman requests, and the request marker.
     let bak = dir.join("config.sh.gerge.bak");
     fs::write(&bak, "VENDOR BOOT PATH\n").expect("write bak");
-    let self_path = dir.join("config.sh.live");
-    fs::write(&self_path, "SUPERVISOR BOOT PATH\n").expect("write live");
+    let vendor_once = if marker_fails {
+        dir.join("no-such-dir/vendor-once")
+    } else {
+        dir.join("vendor-once")
+    };
 
     let init_bin = if binary_present {
         // The supervisor never returns in production; exiting keeps the test
@@ -185,7 +182,7 @@ fn run(
         .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
         .env("ANYKA_INIT_BIN", &init_bin)
         .env("ANYKA_WIFI_MANAGE", &wifi_manage)
-        .env("ANYKA_CONFIG_SELF", &self_path)
+        .env("ANYKA_VENDOR_ONCE", &vendor_once)
         .env("ANYKA_CONFIG_BAK", &bak)
         // Own process group so the backgrounded respawn loop can be killed
         // with one signal once the test is done.
@@ -197,7 +194,7 @@ fn run(
     // `ifconfig` calls, then for restore/reboot side effects to settle.
     let observed = wait_until_deadman_settled(
         &counter,
-        &self_path,
+        &vendor_once,
         &reboot_marker,
         expected_ifconfig_calls,
     );
@@ -223,9 +220,7 @@ fn run(
     Outcome {
         vendor_wifi_started: wifi_marker.exists(),
         rebooted: reboot_marker.exists(),
-        boot_path_restored: fs::read_to_string(&self_path)
-            .expect("read live")
-            .contains("VENDOR BOOT PATH"),
+        vendor_requested: vendor_once.exists(),
         exit_ok: status.success(),
     }
 }
@@ -240,8 +235,8 @@ fn healthy_boot_leaves_everything_alone() {
     );
     assert!(!o.rebooted, "a healthy camera must never be rebooted");
     assert!(
-        !o.boot_path_restored,
-        "the boot path must not be rolled back"
+        !o.vendor_requested,
+        "a healthy boot must not request the vendor path"
     );
 }
 
@@ -254,36 +249,36 @@ fn no_address_hands_wifi_back_to_the_vendor_chain() {
         !o.rebooted,
         "the vendor chain rescued the link; rolling back would be premature"
     );
-    assert!(!o.boot_path_restored);
+    assert!(!o.vendor_requested);
 }
 
 /// The 2026-08-03 dry run: a wedged radio makes `wifi_manage.sh start` fail the
 /// same way anyka-init's own fallback did. Only a reboot clears it, and it must
 /// come back on a boot path that works.
 #[test]
-fn still_dead_after_the_vendor_chain_restores_the_boot_path_and_reboots() {
+fn still_dead_after_the_vendor_chain_requests_one_vendor_boot_and_reboots() {
     let o = run(&[None, None], true, 2, false);
     assert!(
         o.vendor_wifi_started,
         "the vendor chain must be tried first"
     );
     assert!(
-        o.boot_path_restored,
-        "a still-dead link must restore the vendor boot path"
+        o.vendor_requested,
+        "a still-dead link must request the vendor boot path"
     );
     assert!(o.rebooted, "and reboot into it");
 }
 
-/// A failed restore must NOT reboot: rebooting after a failed `cp` would come
-/// back on the unchanged broken wrapper.
+/// A failed request must NOT reboot: without the marker the next boot would
+/// take our path again and loop.
 #[test]
-fn failed_boot_path_restore_does_not_reboot() {
+fn failed_vendor_request_does_not_reboot() {
     let o = run(&[None, None], true, 2, true);
     assert!(o.vendor_wifi_started);
-    assert!(!o.rebooted, "a failed restore must never reboot");
+    assert!(!o.rebooted, "a failed request must never reboot");
     assert!(
-        !o.boot_path_restored,
-        "a failed copy must not have replaced the boot path"
+        !o.vendor_requested,
+        "an unwritable marker must not count as a request"
     );
 }
 
@@ -298,8 +293,63 @@ fn missing_binary_fails_loudly_but_still_arms_the_deadman() {
         o.vendor_wifi_started,
         "the deadman must run despite the exit"
     );
-    assert!(o.boot_path_restored);
+    assert!(o.vendor_requested);
     assert!(o.rebooted);
+}
+
+/// The 2026-12-30 outage: a short AP drop must cost one vendor boot, not move
+/// the camera off our firmware for good. $BAK here is an older wrapper whose own
+/// deadman overwrites config.sh, as on 192.168.30.121.
+#[test]
+fn vendor_boot_happens_once_then_reboots_back_to_ours() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+    stub(dir, "sleep", "exit 0");
+    stub(dir, "telnetd", "exit 0");
+    stub(dir, "sync", "exit 0");
+    let rebooted = dir.join("rebooted");
+    stub(dir, "reboot", &format!("touch '{}'", rebooted.display()));
+    let vendor_self = dir.join("vendor-self");
+    let bak = stub(
+        dir,
+        "config.sh.gerge.bak",
+        &format!(
+            "echo \"${{ANYKA_CONFIG_SELF:-/mnt/Factory/config.sh}}\" > '{}'",
+            vendor_self.display()
+        ),
+    );
+    let ours = dir.join("ours-ran");
+    let init_bin = stub(
+        dir,
+        "anyka-init.bin",
+        &format!("touch '{}'", ours.display()),
+    );
+    let vendor_once = dir.join("vendor-once");
+    fs::write(&vendor_once, "").expect("write marker");
+
+    // The vendor path is `exec`ed, so waiting for the child waits for it.
+    let status = Command::new("sh")
+        .arg(script())
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env("ANYKA_INIT_BIN", &init_bin)
+        .env("ANYKA_CONFIG_BAK", &bak)
+        .env("ANYKA_VENDOR_ONCE", &vendor_once)
+        .status()
+        .expect("run config.sh");
+    assert!(status.success());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !rebooted.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(rebooted.exists(), "a timed reboot must bring us back");
+    assert!(!vendor_once.exists(), "the request must be spent");
+    assert!(!ours.exists(), "both stacks must never run together");
+    assert_eq!(
+        fs::read_to_string(&vendor_self).expect("vendor ran").trim(),
+        "/tmp/config.sh.vendor",
+        "an older wrapper's deadman must not overwrite config.sh"
+    );
 }
 
 /// Run config.sh against an A/B slot layout. Which slot runs is observed by
@@ -348,7 +398,7 @@ fn run_slot(slot_b_present: bool, pointer: Option<&str>) -> SlotOutcome {
         .env_remove("ANYKA_INIT_BIN")
         .env("ANYKA_SLOT_ROOT", dir)
         .env("ANYKA_WIFI_MANAGE", dir.join("wifi_manage.sh"))
-        .env("ANYKA_CONFIG_SELF", dir.join("config.sh.live"))
+        .env("ANYKA_VENDOR_ONCE", dir.join("vendor-once"))
         .env("ANYKA_CONFIG_BAK", dir.join("config.sh.gerge.bak"))
         .process_group(0);
     let mut child = cmd.spawn().expect("run config.sh");

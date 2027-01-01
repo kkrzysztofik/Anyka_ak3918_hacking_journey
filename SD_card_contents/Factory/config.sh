@@ -38,8 +38,26 @@ else
   fi
 fi
 WIFI_MANAGE=${ANYKA_WIFI_MANAGE:-/usr/sbin/wifi_manage.sh}
-SELF=${ANYKA_CONFIG_SELF:-/mnt/Factory/config.sh}
 BAK=${ANYKA_CONFIG_BAK:-/mnt/Factory/config.sh.gerge.bak}
+VENDOR_ONCE=${ANYKA_VENDOR_ONCE:-/mnt/Factory/vendor-once}
+
+# One-boot vendor fallback, requested by the deadman below. The marker is
+# consumed before the vendor path runs, so the next boot is ours again: on
+# 2026-12-30 a ten-minute AP outage moved three cameras to the vendor stack for
+# good, because the deadman used to overwrite this file.
+#
+# The timed reboot is what brings us back; the vendor stack cannot be relied on
+# to reboot itself. To stay on the vendor path deliberately, copy $BAK over config.sh.
+# ponytail: fixed 30 min per attempt; back off if ours is ever broken for long.
+#
+# Older wrappers saved as $BAK carry a deadman that overwrites config.sh, so
+# point theirs at a scratch file.
+if [ -e "$VENDOR_ONCE" ] && [ -r "$BAK" ] && rm -f "$VENDOR_ONCE" && [ ! -e "$VENDOR_ONCE" ]; then
+  sync
+  ( sleep 1800; sync; reboot ) &
+  export ANYKA_CONFIG_SELF=/tmp/config.sh.vendor
+  exec /bin/sh "$BAK"
+fi
 
 # Deadman. P1 (main.rs:16) parks forever on a config error, and wifi bring-up
 # is P2 (main.rs:62) — so a bad anyka.toml leaves telnet listening on an
@@ -54,11 +72,9 @@ BAK=${ANYKA_CONFIG_BAK:-/mnt/Factory/config.sh.gerge.bak}
 # reading back as 0x57F7FFFF — and in that state `wifi_manage.sh start` fails
 # exactly the way anyka-init's own fallback_to_vendor did. Only a reboot clears
 # it. So: try the vendor chain, and if the link is still down a minute later,
-# put the vendor boot path back and reboot into it. The camera returns on
-# gergehack.sh in ~5 minutes instead of waiting for someone to drive out.
-#
-# Restoring is safe to do blind: config.sh.gerge.bak is written before the
-# cutover and never changes afterwards.
+# reboot into the vendor boot path for one boot (see VENDOR_ONCE above). The
+# camera returns on gergehack.sh in ~5 minutes instead of waiting for someone to
+# drive out, and retries ours half an hour later.
 #
 # Armed BEFORE the -x guard on purpose. A missing or corrupt binary exits
 # non-zero, and service.sh's FACTORY_TEST branch then returns without ever
@@ -68,13 +84,12 @@ BAK=${ANYKA_CONFIG_BAK:-/mnt/Factory/config.sh.gerge.bak}
   "$WIFI_MANAGE" start
   sleep 60
   ifconfig wlan0 | grep -q "inet addr" && exit 0
-  # Restore atomically (temp + rename) and reboot only when every step
-  # succeeds: a failed copy must not reboot into the unchanged broken wrapper.
-  RESTORE="${SELF}.restore.$$"
-  if [ -r "$BAK" ] && cp "$BAK" "$RESTORE" && sync && mv "$RESTORE" "$SELF" && sync; then
+  # Reboot only once the request is on disk: otherwise we would come straight
+  # back here and loop.
+  if [ -r "$BAK" ] && echo 1 2>/dev/null > "$VENDOR_ONCE" && sync && [ -e "$VENDOR_ONCE" ]; then
     reboot
   else
-    echo "anyka-init: vendor boot-path restore failed" >&2
+    echo "anyka-init: could not request the vendor boot path" >&2
   fi ) &
 
 if [ ! -x "$BIN" ]; then

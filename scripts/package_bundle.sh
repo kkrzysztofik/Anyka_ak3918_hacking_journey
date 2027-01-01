@@ -82,6 +82,8 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
 cp "${SRC}/anyka-init.bin"        "${STAGE}/"
+# anyka-init execs this to supervise wpa_supplicant; without it wifi crash-loops.
+install -m 0755 "${SRC}/kill-wpa.sh" "${STAGE}/"
 cp -r "${SRC}/vendor-daemon"      "${STAGE}/"
 mkdir -p "${STAGE}/onvif"
 cp "${SRC}/onvif/onvif-rust.bin"  "${STAGE}/onvif/"
