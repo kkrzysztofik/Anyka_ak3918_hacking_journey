@@ -769,6 +769,18 @@ impl Vi {
         Ok(Resolution { width, height })
     }
 
+    /// Returns the configured main and sub channel byte lengths.
+    ///
+    /// Requires a successful [`Vi::set_channel_attr`] call; returns
+    /// [`ViError::NotConfigured`] before configuration or after a failed
+    /// reconfiguration.
+    pub(crate) fn channel_lengths(&self) -> Result<(usize, usize), ViError> {
+        let mut state = self.lock()?;
+        state.begin_call()?;
+        let layout = state.layout.ok_or(ViError::NotConfigured)?;
+        Ok((layout.main_len, layout.sub_len))
+    }
+
     /// Normalizes and applies crop and main/sub channel geometry.
     ///
     /// Widths align to 32 pixels and heights to 8; bounds are validated against

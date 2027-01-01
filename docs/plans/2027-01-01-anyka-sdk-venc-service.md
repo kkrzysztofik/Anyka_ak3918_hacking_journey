@@ -1,6 +1,8 @@
 # Anyka SDK VENC Capture/Encode Service Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+>
+> **Status: all six tasks implemented, reviewed, and hardware-validated (2027-01-02).** Task 4's commit subject is `feat(anyka-sdk): wire VENC workers to encoder thread settings`; the real adapters landed in Task 2. This plan is retained only because repository rule 1 requires explicit written permission before deleting a file.
 
 **Goal:** Connect the validated VI capture session to the Hantro H.264 backend through a bounded, zero-copy capture/encode service and validate both channels on the camera.
 

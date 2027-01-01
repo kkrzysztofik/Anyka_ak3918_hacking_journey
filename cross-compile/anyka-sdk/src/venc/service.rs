@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Capture/encode service connecting VI frames to Hantro H.264 sessions.
 
+#[cfg(test)]
 use std::any::Any;
 use std::collections::VecDeque;
 use std::io;
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use crate::h264::job::EncoderConfig;
+use crate::h264::job::{EncoderConfig, EncoderError};
 use crate::h264::rc::RcConfig;
 use crate::h264::registers::H8290Status;
 use crate::sys::ion::{IonBuffer, IonPool};
@@ -24,6 +25,7 @@ const INPUT_QUEUE_CAPACITY: usize = 2;
 const OUTPUT_QUEUE_CAPACITY: usize = 4;
 const CAPTURE_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 const ENCODE_TIMEOUT: Duration = Duration::from_secs(1);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ENCODE_ATTEMPTS: usize = 4;
 
 /// Identifies one registered encoder stream within a [`VencService`].
@@ -134,6 +136,18 @@ pub enum VencError {
     /// An encoder id is not registered in this service.
     #[error("encoder {0:?} does not exist")]
     UnknownEncoder(EncoderId),
+    /// An encoder spec does not match the configured VI channel geometry.
+    #[error(
+        "encoder for {channel:?} needs {expected} bytes but the configured VI channel has {actual}"
+    )]
+    ChannelMismatch {
+        /// Channel configured by the encoder spec.
+        channel: VideoChannel,
+        /// Bytes required by the encoder spec.
+        expected: usize,
+        /// Bytes of the configured VI channel slice.
+        actual: usize,
+    },
     /// The selected frame slice length does not match the encoder session.
     #[error("frame for {channel:?} has {actual} bytes; encoder needs {expected}")]
     InvalidFrame {
@@ -179,7 +193,9 @@ pub(crate) struct SourceFrame {
     pub(crate) sub_len: usize,
     pub(crate) timestamp_ms: u64,
     pub(crate) sequence: u64,
-    pub(crate) _guard: Option<Arc<dyn Any + Send + Sync>>,
+    pub(crate) _guard: Option<ViFrame>,
+    #[cfg(test)]
+    pub(crate) _test_guard: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl SourceFrame {
@@ -190,7 +206,6 @@ impl SourceFrame {
         let sub_len = frame.sub_len();
         let timestamp_ms = frame.timestamp_ms();
         let sequence = frame.seq();
-        let guard: Arc<dyn Any + Send + Sync> = Arc::new(frame);
         Self {
             main_phys,
             sub_phys,
@@ -198,7 +213,9 @@ impl SourceFrame {
             sub_len,
             timestamp_ms,
             sequence,
-            _guard: Some(guard),
+            _guard: Some(frame),
+            #[cfg(test)]
+            _test_guard: None,
         }
     }
 
@@ -289,6 +306,7 @@ impl ServiceShared {
         self.state.lock().map_err(|_| VencError::LockPoisoned)
     }
 
+    /// Returns true when shutdown was requested or the lock is poisoned.
     fn is_shutdown(&self) -> bool {
         self.state
             .lock()
@@ -305,8 +323,10 @@ impl ServiceShared {
         }
         state.shutdown = true;
         for stream in &mut state.streams {
+            // Output frames are kept so consumers can drain what was already
+            // encoded before observing the fatal/shutdown state. `stop` clears
+            // them after the workers have joined.
             stream.input.clear();
-            stream.output.clear();
         }
         let fatal_message = state.fatal.clone();
         while let Some(control) = state.controls.pop_front() {
@@ -327,6 +347,11 @@ impl ServiceShared {
         let _ = self.begin_shutdown(Some(error.to_string()));
     }
 
+    /// Offer a frame to every encoder queue.
+    ///
+    /// A poisoned state lock drops the frame; capture then stops via
+    /// [`ServiceShared::is_shutdown`] and the failure is reported through the
+    /// worker that observes the poisoned lock.
     fn dispatch(&self, frame: SourceFrame) {
         let Ok(mut state) = self.state.lock() else {
             return;
@@ -343,6 +368,7 @@ impl ServiceShared {
                 stream.dropped_frames = stream.dropped_frames.saturating_add(1);
             }
         }
+        drop(state);
         if pushed {
             self.cv.notify_all();
         }
@@ -372,6 +398,9 @@ fn next_job(state: &mut ServiceState) -> Option<Job> {
     let count = state.streams.len();
     for offset in 0..count {
         let index = (state.next_stream + offset) % count;
+        if state.streams[index].output.len() >= OUTPUT_QUEUE_CAPACITY {
+            continue;
+        }
         if let Some(frame) = state.streams[index].input.pop_front() {
             let channel = state.streams[index].channel;
             let input_bytes = state.streams[index].input_bytes;
@@ -527,16 +556,23 @@ fn encode_worker_inner(
                     channel,
                 };
                 let mut state = shared.lock()?;
-                while state.streams[stream].output.len() >= OUTPUT_QUEUE_CAPACITY && !state.shutdown
-                {
-                    state = shared.cv.wait(state).map_err(|_| VencError::LockPoisoned)?;
-                }
                 if state.shutdown {
                     return Ok(());
                 }
                 state.streams[stream].output.push_back(frame);
                 drop(state);
                 shared.cv.notify_all();
+            }
+            Err(VencError::Backend(HantroError::Status(H8290Status::BufferFull))) => {
+                // Retries were exhausted: the encoder already incremented its
+                // QP penalty and restarted the GOP, so drop this picture,
+                // count it, and resynchronise on the next IDR instead of
+                // treating a recoverable buffer overflow as a wedged core.
+                let mut state = shared.lock()?;
+                if let Some(stream) = state.streams.get_mut(stream) {
+                    stream.dropped_frames = stream.dropped_frames.saturating_add(1);
+                }
+                drop(state);
             }
             Err(error) => {
                 shared.fail(&error);
@@ -573,7 +609,12 @@ impl FrameSource for ViSource {
     }
 }
 
-fn output_buffer_bytes(video: &EncoderConfig) -> usize {
+/// Output buffer size needed for one encoded picture.
+///
+/// The allocation is half the luma area, at least 128 KiB, rounded up to an
+/// 8-byte boundary. The synthetic probe and the hardware backend both use
+/// this formula.
+pub fn output_buffer_bytes(video: &EncoderConfig) -> usize {
     let luma = (video.width as usize).saturating_mul(video.height as usize);
     let size = (luma / 2).max(128 * 1024);
     (size + 7) & !7
@@ -652,6 +693,41 @@ impl EncodeBackend for HantroBackend {
         Ok(session.reconfigure(rc)?)
     }
 }
+fn expected_input_bytes(video: &EncoderConfig) -> Result<usize, VencError> {
+    let row = if video.input_row_length != 0 {
+        video.input_row_length
+    } else {
+        video.width
+    };
+    let bytes = crate::h264::registers::input_bytes(row, video.height);
+    if bytes == 0 {
+        return Err(HantroError::Encode(EncoderError::InvalidConfig).into());
+    }
+    Ok(bytes)
+}
+
+fn validate_spec_geometry(
+    specs: &[EncoderSpec],
+    main_len: usize,
+    sub_len: usize,
+) -> Result<(), VencError> {
+    for spec in specs {
+        let expected = expected_input_bytes(&spec.video)?;
+        let actual = match spec.channel {
+            VideoChannel::Main => main_len,
+            VideoChannel::Sub => sub_len,
+        };
+        if expected != actual {
+            return Err(VencError::ChannelMismatch {
+                channel: spec.channel,
+                expected,
+                actual,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Shared VENC capture/encode service.
 pub struct VencService {
     shared: Arc<ServiceShared>,
@@ -662,9 +738,11 @@ impl VencService {
     /// Starts capture and encoding for the given encoder specifications.
     ///
     /// The caller must configure the `Vi` channel geometry before calling this.
-    /// The service opens the Hantro core, creates one session per spec, starts
-    /// VI capture, and spawns the capture and encode workers. Empty specs or
-    /// startup failures return an error without leaving workers running.
+    /// The encoder specs are validated against those channel sizes before the
+    /// Hantro core is opened. Startup then creates one session per spec, starts
+    /// VI capture, and spawns the capture and encode workers. Empty specs,
+    /// geometry mismatches, or startup failures return an error without
+    /// leaving workers running.
     pub fn start(
         vi: Vi,
         pool: IonPool,
@@ -673,6 +751,8 @@ impl VencService {
         if specs.is_empty() {
             return Err(VencError::NoEncoders);
         }
+        let (main_len, sub_len) = vi.channel_lengths()?;
+        validate_spec_geometry(&specs, main_len, sub_len)?;
         let device = HantroDevice::open()?;
         let backend: Box<dyn EncodeBackend> = Box::new(HantroBackend::new(device, pool));
         let source: Box<dyn FrameSource> = Box::new(ViSource { vi });
@@ -815,10 +895,7 @@ impl VencStream {
     pub fn recv_timeout(&self, timeout: Duration) -> Result<EncodedFrame, VencError> {
         let started = Instant::now();
         let mut state = self.shared.lock()?;
-        let index = self.id.index();
-        if index >= state.streams.len() {
-            return Err(VencError::UnknownEncoder(self.id));
-        }
+        let index = self.checked_index(&state)?;
         loop {
             if let Some(frame) = state.streams[index].output.pop_front() {
                 drop(state);
@@ -848,10 +925,7 @@ impl VencStream {
     /// Return the next encoded frame if one is already queued.
     pub fn try_recv(&self) -> Result<Option<EncodedFrame>, VencError> {
         let mut state = self.shared.lock()?;
-        let index = self.id.index();
-        if index >= state.streams.len() {
-            return Err(VencError::UnknownEncoder(self.id));
-        }
+        let index = self.checked_index(&state)?;
         if let Some(frame) = state.streams[index].output.pop_front() {
             drop(state);
             self.shared.cv.notify_all();
@@ -892,9 +966,14 @@ impl VencStream {
     /// Apply new rate-control and GOP settings from the next frame on.
     ///
     /// Blocks until the encode worker validates the configuration and returns
-    /// its result. A rejected configuration leaves the stream running with
-    /// its previous settings.
+    /// its result, or returns [`VencError::Timeout`] after two seconds. A
+    /// rejected configuration leaves the stream running with its previous
+    /// settings.
     pub fn reconfigure(&self, rc: RcConfig) -> Result<(), VencError> {
+        self.reconfigure_timeout(rc, CONTROL_TIMEOUT)
+    }
+
+    fn reconfigure_timeout(&self, rc: RcConfig, timeout: Duration) -> Result<(), VencError> {
         let (reply, response) = mpsc::sync_channel(1);
         {
             let mut state = self.shared.lock()?;
@@ -912,11 +991,17 @@ impl VencStream {
             });
         }
         self.shared.cv.notify_all();
-        response
-            .recv()
-            .map_err(|_| VencError::WorkerFailed("encoder worker stopped before replying".into()))?
+        match response.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(VencError::Timeout(timeout)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(VencError::WorkerFailed(
+                "encoder worker stopped before replying".into(),
+            )),
+        }
     }
-    /// Number of input frames dropped for this stream because its queue was full.
+
+    /// Number of input frames dropped for this stream because its queue was
+    /// full or its picture did not fit the encoder output buffer after retries.
     ///
     /// Returns 0 if the service state lock is poisoned.
     pub fn dropped_frames(&self) -> u64 {

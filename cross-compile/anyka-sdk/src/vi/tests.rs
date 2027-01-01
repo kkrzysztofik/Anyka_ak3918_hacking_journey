@@ -699,6 +699,17 @@ fn test_sensor_resolution_returns_cropcap_bounds_and_rejects_zero() {
 }
 
 #[test]
+fn test_channel_lengths_returns_configured_main_and_sub_lengths() {
+    let (mut vi, _video_state, _allocator_state, _isp_state) = open_session();
+    assert!(matches!(vi.channel_lengths(), Err(ViError::NotConfigured)));
+    vi.set_channel_attr(live_attr()).expect("configure VI");
+    assert_eq!(
+        vi.channel_lengths().expect("channel lengths"),
+        (1_382_400, 345_600)
+    );
+}
+
+#[test]
 fn test_set_channel_attr_configures_v4l2_and_3dnr_once() {
     let (mut vi, video_state, allocator_state, isp_state) = open_session();
     assert!(vi.isp_diagnostics().is_empty());

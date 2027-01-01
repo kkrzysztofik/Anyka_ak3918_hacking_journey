@@ -5,4 +5,5 @@ pub mod service;
 
 pub use service::{
     EncodedFrame, EncoderId, EncoderSpec, VencError, VencService, VencStream, VideoChannel,
+    output_buffer_bytes,
 };

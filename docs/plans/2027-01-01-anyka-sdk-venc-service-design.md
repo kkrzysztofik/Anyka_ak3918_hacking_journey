@@ -24,9 +24,9 @@ daemon protocol.
   `Vi` session; the encode worker owns the Hantro device and all encoder
   sessions.
 - Give each encoder a bounded input queue and a bounded output queue. Input
-  overflow drops the newest frame for that encoder and counts it; output
-  backpressure blocks the encode worker so an encoded frame is not discarded
-  on the way to the caller.
+  overflow drops the newest frame for that encoder and counts it; a full
+  output queue makes the encode worker skip that stream without discarding an
+  encoded frame while other streams continue.
 - Release a `ViFrame` lease only after every encoder that received it has
   finished with it.
 - Provide `EncodedFrame` values carrying owned Annex B bytes, the VI
@@ -139,13 +139,16 @@ Each service has exactly two workers:
   Because every queue entry and the currently encoding frame hold a clone of
   the same `ViFrame`, the V4L2 slot is not requeued until the last encoder
   copy is gone.
-- **Encode worker** owns the `HantroBackend`. It processes pending control
-  messages, round-robins across encoders with queued frames, validates the
-  selected slice, calls the backend, and pushes the copied output into that
-  stream's output queue. If the output queue (capacity four) is full, the
-  worker waits for a consumer to make room; new input frames then overflow
-  the input queues and are counted as drops. This keeps encoded frames in
-  order and avoids silently corrupting the H.264 stream.
+- **Encode worker** owns the `HantroBackend`. Each loop it processes pending
+  control messages, then round-robins across encoders that have queued input
+  **and** room in their output queue (capacity four), validates the selected
+  slice, calls the backend, and pushes the copied output. A stream whose
+  output queue is full is skipped while other streams continue; its input
+  queue overflows and counts drops. If no stream can be served, the worker
+  waits on the condition variable and rechecks controls on every wake. This
+  preserves per-stream frame order, never discards an encoded frame, and
+  prevents one stalled consumer from stalling the other stream or control
+  processing.
 
 Both queues use the service mutex and condition variable; there is no unbounded
 hot-path queue. `EncoderSpec` is immutable after start. Output data is copied
@@ -157,28 +160,37 @@ matching the parent design's retained copy boundary.
 - `request_intra` queues an IDR request; the encode worker applies it to the
   next encoded frame.
 - `reconfigure` queues a rate-control/GOP change with a one-shot reply. The
-  caller receives the backend's validation result synchronously. A rejected
-  config is local to that control call; the stream keeps using its previous
-  settings.
+  caller receives the backend's validation result synchronously, or
+  `VencError::Timeout` after two seconds. A rejected config is local to that
+  control call; the stream keeps using its previous settings.
+- A `BufferFull` encoder status is retried on the same leased frame up to
+  four attempts. The encoder raises QP and restarts the GOP after each
+  overflow, so an exhausted retry drops and counts that picture and the
+  service continues; the next picture is an IDR.
 - The H.264 backend is deterministic and always uses the size-control path.
   The vendor's scene-check switch is effectively off and `METHOD_ISIZE_CTRL`
   is always in effect, so this phase exposes no no-op scene/method knobs. GOP
   and bitrate are carried in `RcConfig`.
 - `request_intra` and `reconfigure` return `StreamClosed` after stop. Runtime
-  encode/capture failures make the whole service fatal because they indicate a
-  wedged or unusable hardware owner; the owning process can then be restarted
-  by the supervisor, matching the crash-only model.
+  encode/capture failures other than an exhausted `BufferFull` retry make the
+  whole service fatal because they indicate a wedged or unusable hardware
+  owner; the owning process can then be restarted by the supervisor, matching
+  the crash-only model.
 
 ## Lifecycle and ownership
 
-`VencService::start` validates that at least one encoder is specified, opens
-the Hantro backend and creates all sessions/output buffers, calls
-`Vi::capture_on`, and only then spawns the workers. Startup failures are
-returned synchronously without leaving worker threads behind.
+`VencService::start` validates that at least one encoder is specified, checks
+each spec's input size against the configured `Vi` main/sub channel lengths
+before touching hardware, opens the Hantro backend and creates all
+sessions/output buffers, calls `Vi::capture_on`, and only then spawns the
+workers. Startup failures are returned synchronously without leaving worker
+threads behind.
 
-`stop` sets the shutdown flag, wakes waiters, clears queued input/output and
-pending control replies, joins the encode worker first and the capture worker
-second, and then calls `capture_off` on the returned capture source. The
+`stop` sets the shutdown flag, wakes waiters, clears queued input and pending
+control replies, joins the encode worker first and the capture worker second,
+then clears queued output and calls `capture_off` on the returned capture
+source. A fatal shutdown leaves already-encoded output frames drainable until
+`stop` clears them. The
 encode worker must have dropped every `ViFrame` clone before `capture_off`,
 otherwise it would fail with `FramesOutstanding`. `Drop` performs the same
 shutdown and ignores errors. Capture errors, encode errors, and `capture_off`
@@ -202,16 +214,23 @@ Host tests use the service's internal `FrameSource` and `EncodeBackend` traits.
   released only after the last encoder copy is dropped;
 - a full input queue drops newest frames and increments the drop counter
   without stalling capture;
-- a full output queue blocks the encode worker rather than losing data;
-- `request_intra` affects the next frame and `reconfigure` is synchronous,
-  rejecting an invalid config without stopping the stream;
+- a full output queue skips that stream without losing encoded data while
+  the other stream keeps delivering frames and controls stay responsive;
+- `request_intra` affects the next frame and `reconfigure` is synchronous and
+  bounded, rejecting an invalid config without stopping the stream;
+- a geometry mismatch is rejected before startup, and an exhausted
+  `BufferFull` retry counts and drops only that picture so the stream
+  continues;
 - normal stop, stop after a worker error, repeated stop, and `Drop` all join
   workers and stop capture;
-- fatal capture/backend errors reach every stream as `WorkerFailed` and are
-  returned by `stop`.
+- fatal capture/backend errors and worker panics reach every stream as
+  `WorkerFailed`, leave already-encoded frames drainable, and are returned by
+  `stop`.
 
-`vi` gets a host test for the frame physical address helper. The existing
-H.264/Hantro tests and the synthetic `venc_probe` path remain unchanged.
+`vi` gets host tests for the frame physical address helper and configured
+channel lengths. The existing H.264/Hantro tests and the synthetic
+`venc_probe` path remain unchanged except for sharing the output-buffer size
+helper.
 
 ## Hardware validation
 
@@ -220,7 +239,10 @@ Extend `venc_probe` with a camera mode (default synthetic mode unchanged):
 Each cycle opens `Vi`, configures 1280x720 main and 640x360 sub, starts the
 service with both encoders, receives both streams, and writes
 `<output-prefix>-main.h264` and `<output-prefix>-sub.h264`. It prints frame
-metadata, intra flags, dropped counts, and ION free/capacity per cycle.
+metadata, intra flags, dropped counts, ION free/capacity, and worker scheduling
+per cycle. It fails on any drop or ION leak, drains both streams even past the
+requested frame count so one full queue cannot block the other, and keeps the
+synthetic mode unchanged.
 
 Run with the user's camera daemon stopped. Verify both files decode with
 ffprobe/ffmpeg, frame counts and resolutions match, requested IDR/GOP/bitrate
@@ -231,13 +253,13 @@ checks) do not leak or wedge, and `vendor-daemon` recovers afterwards.
 
 - **Queue overflow can drop input frames.** Counted and exposed; hardware
   probe checks steady-state drops and decode continuity.
-- **Output backpressure can stall encoding.** Intentional to preserve stream
-  order; callers must consume frames. `request_intra`/`reconfigure` can wait
-  behind a full output queue, so the daemon consumer should not hold a control
-  call while it is the only reader.
-- **Input/config length mismatch can encode wrong bytes.** The service checks
-  the exact channel slice length against the encoder session and fails the
-  service if they disagree.
+- **A stream consumer can stop reading its output queue.** The encode worker
+  skips that stream and continues serving the other streams; the stalled
+  stream’s input queue drops and counts frames until its consumer resumes.
+  Output frames already encoded for it remain in order.
+- **Input/config length mismatch can encode wrong bytes.** `start` checks every
+  encoder spec against the configured `Vi` channel lengths before opening the
+  Hantro core; a runtime slice check remains as a defensive backstop.
 - **SCHED_RR may be unavailable on a host.** Thread creation still succeeds
   with the stack size; the camera runs as root and uses the vendor priority.
 - **Stack overflow on the 200 KiB stacks.** Hardware probe exercises both
@@ -256,8 +278,9 @@ checks) do not leak or wedge, and `vendor-daemon` recovers afterwards.
 
 ## Implementation outcome
 
-Implemented and validated on 2027-01-01; commits `f3ee772b` through the
-final commit on `feat/anyka-sdk-venc-service`.
+Implemented and validated on 2027-01-01, with Claude review follow-ups on
+2027-01-02; commits `f3ee772b` through the final commit on
+`feat/anyka-sdk-venc-service`.
 
 - Zero-copy bridge: `ViFrame::phys_at` computes the main/sub physical slice
   address with a checked offset, and `HantroInput` feeds
@@ -265,8 +288,10 @@ final commit on `feat/anyka-sdk-venc-service`.
 - Service: `venc::service` provides `VencService`, `VencStream`, `EncoderSpec`,
   `EncodedFrame`, and `VencError`, with one capture worker, one encode worker,
   bounded per-encoder input (2) and output (4) queues, drop accounting,
-  round-robin dispatch, synchronous controls, fatal-error propagation, and
-  clean `stop`/`Drop` ordering.
+  round-robin dispatch, per-stream output-queue skipping, bounded synchronous
+  controls, retry/drop handling, fatal-error propagation, and clean
+  `stop`/`Drop` ordering. `output_buffer_bytes` is the shared output-size
+  helper.
 - Threads: `sys::thread` names the workers, requests the vendor 200 KiB stack,
   and applies best-effort SCHED_RR priority 90.
 - Probe: `venc_probe` preserves synthetic mode and adds camera mode plus
@@ -274,25 +299,26 @@ final commit on `feat/anyka-sdk-venc-service`.
 
 ### Validation evidence
 
-Host: 178 `anyka-sdk` tests pass (20 service tests), Clippy `-D warnings`, fmt
+Host: 184 `anyka-sdk` tests pass (25 service tests), Clippy `-D warnings`, fmt
 check, rustdoc `-D warnings`, and the ARM release build of the library,
 `venc_probe`, and `vi_probe`.
 
-Final camera run (bench camera `192.168.2.198`, `vendor-daemon` disabled via
-`/tmp/supctl` and restored afterward): `venc_probe --vi /data/sensor
-/tmp/venc_final 3 75` exited 0; a separate 1-cycle 12-frame check also exited
-0. Each cycle produced 75 main and 75 sub frames with 6/2 intra frames, 0
-drops, and ION free=25,165,824 bytes (equal to capacity and baseline).
-`request_intra` was satisfied at main frame 19 each cycle; a valid reconfigure
-to 1,500,000 bps and GOP 12 was accepted; an invalid `fps_num=0` reconfigure
-was rejected without stopping the stream. Both downloaded files decoded with
-ffmpeg (RC 0), 225 frames each, Constrained Baseline, 1280x720 and 640x360 at
-25 fps. Main keyframes were at relative frames 1, 19, 31, 43, 55, 67 per
-cycle (18 total) with 1.517 Mbps payload; sub keyframes were at 1 and 51 (6
-total) with 0.499 Mbps. fd=9, maps=28, and VmRSS=904 kB were steady after
+Final camera run after Claude review fixes (bench camera `192.168.2.198`,
+`vendor-daemon` disabled via `/tmp/supctl` and restored afterward):
+`venc_probe --vi /data/sensor /tmp/venc_fix 3 75` exited 0 and a separate
+1-cycle 12-frame check also exited 0. Each cycle produced 75 main and 75 sub
+frames with 6/2 intra frames, 0 drops, and ION free=25,165,824 bytes (equal to
+capacity and baseline). `request_intra` was satisfied at main frame 19 each
+cycle; a valid reconfigure to 1,500,000 bps and GOP 12 was accepted; an invalid
+`fps_num=0` reconfigure was rejected without stopping the stream. Both workers
+reported `SCHED_RR` policy 2 with rt_priority 90. Both downloaded files decoded
+with ffmpeg (RC 0), 225 frames each, Constrained Baseline, 1280x720 and 640x360
+at 25 fps. Main keyframes were at relative frames 1, 19, 31, 43, 55, 67 per
+cycle (18 total) with 1.523 Mbps payload; sub keyframes were at 1 and 51 (6
+total) with 0.497 Mbps. fd=9, maps=28, and VmRSS=912 kB were steady after
 warmup. After restore, `vendor-daemon` and `onvif-rust` were running, frame
 sockets existed, and diagnostics reported `status=healthy`, no degraded
-services, frame age 35 ms.
+services, frame age 37 ms.
 
 ### Deviations and review follow-ups
 
@@ -303,16 +329,25 @@ services, frame age 35 ms.
   `<prefix>-main.h264`/`<prefix>-sub.h264` files; defaults are 1 cycle and 50
   frames. Synthetic mode `venc_probe [output.h264] [frames]` is unchanged.
 - `VencError` carries defensive variants beyond the API sketch:
-  `UnknownEncoder`, `MissingFrameAddress`, `LockPoisoned`, and
-  `OutputTooLarge`.
-- The fresh branch review found no Critical issues. Both Important findings
-  are fixed: `BufferFull` retries the same frame up to four attempts before
-  becoming fatal, and a panic guard in both workers records a fatal
-  `WorkerPanicked`, wakes all consumers, and is still returned by `stop`.
-  Follow-ups also made truncated backend output an error, coalesced pending
-  `request_intra` messages, documented the drop-on-spawn source contract and
-  poisoned-lock fallback, and added tests for capture errors, output resume,
-  worker panics, BufferFull retries, and controls after stop.
+  `UnknownEncoder`, `MissingFrameAddress`, `LockPoisoned`,
+  `OutputTooLarge`, and `ChannelMismatch`.
+- The first fresh branch review found no Critical issues and fixed `BufferFull`
+  retry, worker panic propagation, truncated backend output, coalesced
+  `request_intra` messages, the drop-on-spawn source contract, and tests for
+  capture errors, output resume, worker panics, BufferFull retries, and
+  controls after stop.
+- The Claude Code review found no Critical issues and four Important findings,
+  all fixed: the encode worker skips a stream whose output queue is full so
+  other streams and controls continue; exhausted `BufferFull` retries drop and
+  count only that picture and continue; `reconfigure` has a two-second
+  deadline; and `start` checks spec geometry against the configured `Vi`
+  channel lengths before opening the Hantro core. Minor follow-ups: fatal
+  shutdown keeps encoded output drainable until `stop`; the probe fails on any
+  drop and drains both streams past the requested count; production
+  `SourceFrame` stores `Option<ViFrame>` without a type-erased guard;
+  `output_buffer_bytes` is shared with the synthetic probe; notifications occur
+  after unlocking; poison fallbacks are documented; and worker scheduler
+  policy/priority is printed and verified on the camera.
 - The implementation plan `docs/plans/2027-01-01-anyka-sdk-venc-service.md`
   remains in place: repository rule 1 requires explicit written permission to
   delete a file. It is pending retirement.

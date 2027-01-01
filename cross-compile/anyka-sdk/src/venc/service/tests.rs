@@ -84,11 +84,16 @@ struct EncodeGate {
 struct FakeBackend {
     state: Arc<Mutex<FakeBackendState>>,
     gate: Option<EncodeGate>,
+    reconfigure_gate: Option<EncodeGate>,
 }
 
 impl FakeBackend {
     fn new(state: Arc<Mutex<FakeBackendState>>) -> Self {
-        Self { state, gate: None }
+        Self {
+            state,
+            gate: None,
+            reconfigure_gate: None,
+        }
     }
 }
 
@@ -152,10 +157,17 @@ impl EncodeBackend for FakeBackend {
     }
 
     fn reconfigure(&mut self, session: usize, rc: RcConfig) -> Result<(), VencError> {
-        let mut state = self.state.lock().expect("backend state");
-        state.reconfigure.push((session, rc));
-        state.events.push(FakeEvent::Reconfigure(session));
-        if state.reject_reconfigure {
+        let reject = {
+            let mut state = self.state.lock().expect("backend state");
+            state.reconfigure.push((session, rc));
+            state.events.push(FakeEvent::Reconfigure(session));
+            state.reject_reconfigure
+        };
+        if let Some(gate) = self.reconfigure_gate.as_mut() {
+            let _ = gate.entered.send(session);
+            let _ = gate.release.recv_timeout(Duration::from_secs(2));
+        }
+        if reject {
             return Err(VencError::Backend(HantroError::UnexpectedAsicId(0)));
         }
         Ok(())
@@ -204,7 +216,8 @@ fn frame(
         sub_len,
         timestamp_ms,
         sequence,
-        _guard: guard,
+        _guard: None,
+        _test_guard: guard,
     }
 }
 
@@ -240,8 +253,14 @@ fn fill_output_queue(
     }
     source_tx
         .send(frame(0x1000, 192, 0x2000, 96, 5, 5, None))
-        .expect("send blocking frame");
-    wait_until(|| backend_state.lock().expect("backend state").encodes.len() == 5);
+        .expect("send queued frame");
+    wait_until(|| {
+        let state = stream.shared.state.lock().expect("service state");
+        state.streams[0]
+            .input
+            .iter()
+            .any(|queued| queued.sequence == 5)
+    });
     for sequence in 6..=10 {
         source_tx
             .send(frame(0x1000, 192, 0x2000, 96, sequence, sequence, None))
@@ -253,9 +272,14 @@ fn fill_output_queue(
     });
     let state = stream.shared.state.lock().expect("service state");
     assert_eq!(state.streams[0].output.len(), OUTPUT_QUEUE_CAPACITY);
+    assert_eq!(state.streams[0].input.len(), INPUT_QUEUE_CAPACITY);
+    assert_eq!(
+        state.streams[0].input.front().map(|queued| queued.sequence),
+        Some(5)
+    );
     assert_eq!(
         backend_state.lock().expect("backend state").encodes.len(),
-        5
+        OUTPUT_QUEUE_CAPACITY
     );
 }
 
@@ -371,6 +395,7 @@ fn test_frame_lease_survives_until_last_encoder_finishes() {
             entered: entered_tx,
             release: release_rx,
         }),
+        reconfigure_gate: None,
     };
     let dropped = Arc::new(AtomicUsize::new(0));
     let guard: Arc<dyn Any + Send + Sync> = Arc::new(DropCounter {
@@ -570,7 +595,7 @@ fn test_input_overflow_keeps_oldest_and_counts_drops() {
 }
 
 #[test]
-fn test_output_backpressure_blocks_worker_and_counts_input_drops() {
+fn test_output_backpressure_skips_full_stream_and_counts_input_drops() {
     let (source_tx, source_rx) = mpsc::channel();
     let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
     let source = FakeSource {
@@ -670,7 +695,7 @@ fn test_drop_service_stops_source_and_closes_streams() {
 }
 
 #[test]
-fn test_stop_unblocks_pending_reconfigure_waiter() {
+fn test_reconfigure_succeeds_while_output_queue_is_full() {
     let (source_tx, source_rx) = mpsc::channel();
     let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
     let source = FakeSource {
@@ -679,23 +704,33 @@ fn test_stop_unblocks_pending_reconfigure_waiter() {
     };
     let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
     let backend = FakeBackend::new(Arc::clone(&backend_state));
-    let (mut service, mut streams) = VencService::start_with_parts(
+    let (mut service, streams) = VencService::start_with_parts(
         Box::new(source),
         Box::new(backend),
         vec![spec(VideoChannel::Main, 16, 8)],
     )
     .expect("start service");
     fill_output_queue(&source_tx, &streams[0], &backend_state);
-    let stream = streams.remove(0);
-    let shared = Arc::clone(&stream.shared);
-    let waiter = thread::spawn(move || stream.reconfigure(RcConfig::default()));
+    let rc = RcConfig {
+        gop_len: 17,
+        bitrate: 123_456,
+        ..RcConfig::default()
+    };
+    streams[0]
+        .reconfigure(rc)
+        .expect("reconfigure while output is full");
     wait_until(|| {
-        let state = shared.state.lock().expect("service state");
-        !state.controls.is_empty()
+        let backend = backend_state.lock().expect("backend state");
+        backend.reconfigure == vec![(0, rc)]
+    });
+    streams[0]
+        .request_intra()
+        .expect("intra request while output is full");
+    wait_until(|| {
+        let backend = backend_state.lock().expect("backend state");
+        backend.request_intra == vec![0]
     });
     service.stop().expect("stop service");
-    let result = waiter.join().expect("waiter thread");
-    assert!(matches!(result, Err(VencError::StreamClosed)));
     drop(source_tx);
 }
 
@@ -842,7 +877,7 @@ fn test_buffer_full_retries_same_frame_until_it_fits() {
 }
 
 #[test]
-fn test_buffer_full_retry_limit_is_fatal() {
+fn test_buffer_full_retry_limit_drops_frame_and_continues() {
     let (source_tx, source_rx) = mpsc::channel();
     let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
     let source = FakeSource {
@@ -864,20 +899,23 @@ fn test_buffer_full_retry_limit_is_fatal() {
     source_tx
         .send(frame(0x1000, 192, 0x2000, 96, 8, 8, None))
         .expect("send frame");
-    assert!(matches!(
-        streams[0].recv_timeout(Duration::from_secs(1)),
-        Err(VencError::WorkerFailed(_))
-    ));
+    wait_until(|| streams[0].dropped_frames() == 1);
     assert_eq!(
         backend_state.lock().expect("backend state").encodes.len(),
         MAX_ENCODE_ATTEMPTS
     );
-    assert!(matches!(
-        service.stop(),
-        Err(VencError::Backend(HantroError::Status(
-            H8290Status::BufferFull
-        )))
-    ));
+    backend_state
+        .lock()
+        .expect("backend state")
+        .buffer_full_remaining = 0;
+    source_tx
+        .send(frame(0x1000, 192, 0x2000, 96, 9, 9, None))
+        .expect("send recovery frame");
+    let frame = streams[0]
+        .recv_timeout(Duration::from_secs(1))
+        .expect("service continues after dropped picture");
+    assert_eq!(frame.sequence(), 9);
+    service.stop().expect("stop service");
     drop(source_tx);
 }
 
@@ -913,6 +951,205 @@ fn test_controls_and_recv_after_stop_return_stream_closed() {
     assert!(matches!(
         streams[0].recv_timeout(Duration::from_millis(10)),
         Err(VencError::StreamClosed)
+    ));
+    drop(source_tx);
+}
+#[test]
+fn test_validate_spec_geometry_rejects_channel_mismatch() {
+    assert!(validate_spec_geometry(&[spec(VideoChannel::Main, 16, 8)], 192, 96).is_ok());
+    assert!(matches!(
+        validate_spec_geometry(&[spec(VideoChannel::Main, 16, 8)], 96, 96),
+        Err(VencError::ChannelMismatch {
+            channel: VideoChannel::Main,
+            expected: 192,
+            actual: 96
+        })
+    ));
+    assert!(validate_spec_geometry(&[spec(VideoChannel::Sub, 8, 8)], 192, 96).is_ok());
+    assert!(matches!(
+        validate_spec_geometry(&[spec(VideoChannel::Sub, 8, 8)], 192, 192),
+        Err(VencError::ChannelMismatch {
+            channel: VideoChannel::Sub,
+            expected: 96,
+            actual: 192
+        })
+    ));
+}
+
+#[test]
+fn test_output_buffer_bytes_matches_probe_formula() {
+    assert_eq!(output_buffer_bytes(&EncoderConfig::default()), 460_800);
+    assert_eq!(
+        output_buffer_bytes(&EncoderConfig {
+            width: 16,
+            height: 8,
+            ..EncoderConfig::default()
+        }),
+        128 * 1024
+    );
+}
+
+#[test]
+fn test_full_output_does_not_stall_other_stream_or_controls() {
+    let (source_tx, source_rx) = mpsc::channel();
+    let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
+    let source = FakeSource {
+        state: Arc::clone(&source_state),
+        frames: source_rx,
+    };
+    let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
+    let backend = FakeBackend::new(Arc::clone(&backend_state));
+    let (mut service, streams) = VencService::start_with_parts(
+        Box::new(source),
+        Box::new(backend),
+        vec![
+            spec(VideoChannel::Main, 16, 8),
+            spec(VideoChannel::Sub, 8, 8),
+        ],
+    )
+    .expect("start service");
+    for sequence in 1..=4 {
+        source_tx
+            .send(frame(0x1000, 192, 0x2000, 96, sequence, sequence, None))
+            .expect("send fill frame");
+        wait_until(|| {
+            let state = streams[0].shared.state.lock().expect("service state");
+            state.streams[0].output.len() == sequence as usize
+                && state.streams[1].output.len() == sequence as usize
+        });
+    }
+    for expected in 1..=4 {
+        let frame = streams[1]
+            .recv_timeout(Duration::from_secs(1))
+            .expect("sub initial frame");
+        assert_eq!(frame.sequence(), expected);
+    }
+    let rc = RcConfig {
+        gop_len: 17,
+        ..RcConfig::default()
+    };
+    streams[0]
+        .reconfigure(rc)
+        .expect("reconfigure while main output is full");
+    for sequence in 5..=8 {
+        source_tx
+            .send(frame(0x1000, 192, 0x2000, 96, sequence, sequence, None))
+            .expect("send frame while main is full");
+        let frame = streams[1]
+            .recv_timeout(Duration::from_secs(1))
+            .expect("sub continues while main output is full");
+        assert_eq!(frame.sequence(), sequence);
+    }
+    wait_until(|| streams[0].dropped_frames() > 0);
+    {
+        let state = streams[0].shared.state.lock().expect("service state");
+        assert_eq!(state.streams[0].output.len(), OUTPUT_QUEUE_CAPACITY);
+        assert_eq!(state.streams[1].output.len(), 0);
+    }
+    {
+        let backend = backend_state.lock().expect("backend state");
+        assert!(backend.reconfigure.contains(&(0, rc)));
+        assert_eq!(
+            backend
+                .encodes
+                .iter()
+                .filter(|(session, _, _)| *session == 0)
+                .count(),
+            OUTPUT_QUEUE_CAPACITY
+        );
+    }
+    service.stop().expect("stop service");
+    drop(source_tx);
+}
+
+#[test]
+fn test_reconfigure_timeout_returns_timeout_and_worker_stays_alive() {
+    let (source_tx, source_rx) = mpsc::channel();
+    let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
+    let source = FakeSource {
+        state: Arc::clone(&source_state),
+        frames: source_rx,
+    };
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::channel();
+    let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
+    let backend = FakeBackend {
+        state: Arc::clone(&backend_state),
+        gate: None,
+        reconfigure_gate: Some(EncodeGate {
+            entered: entered_tx,
+            release: release_rx,
+        }),
+    };
+    let (mut service, streams) = VencService::start_with_parts(
+        Box::new(source),
+        Box::new(backend),
+        vec![spec(VideoChannel::Main, 16, 8)],
+    )
+    .expect("start service");
+    let timeout = Duration::from_millis(20);
+    let result = streams[0].reconfigure_timeout(RcConfig::default(), timeout);
+    assert!(matches!(result, Err(VencError::Timeout(value)) if value == timeout));
+    assert_eq!(
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("reconfigure entered"),
+        0
+    );
+    release_tx.send(0).expect("release reconfigure");
+    source_tx
+        .send(frame(0x1000, 192, 0x2000, 96, 1, 1, None))
+        .expect("send frame");
+    let frame = streams[0]
+        .recv_timeout(Duration::from_secs(1))
+        .expect("frame after reconfigure timeout");
+    assert_eq!(frame.sequence(), 1);
+    service.stop().expect("stop service");
+    drop(source_tx);
+}
+
+#[test]
+fn test_fatal_error_leaves_already_encoded_frames_drainable() {
+    let (source_tx, source_rx) = mpsc::channel();
+    let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
+    let source = FakeSource {
+        state: Arc::clone(&source_state),
+        frames: source_rx,
+    };
+    let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
+    let backend = FakeBackend::new(Arc::clone(&backend_state));
+    let (mut service, streams) = VencService::start_with_parts(
+        Box::new(source),
+        Box::new(backend),
+        vec![spec(VideoChannel::Main, 16, 8)],
+    )
+    .expect("start service");
+    source_tx
+        .send(frame(0x1000, 192, 0x2000, 96, 1, 1, None))
+        .expect("send queued frame");
+    wait_until(|| {
+        let state = streams[0].shared.state.lock().expect("service state");
+        state.streams[0].output.len() == 1
+    });
+    backend_state.lock().expect("backend state").fail_encode = true;
+    source_tx
+        .send(frame(0x1000, 192, 0x2000, 96, 2, 2, None))
+        .expect("send failing frame");
+    wait_until(|| {
+        let state = streams[0].shared.state.lock().expect("service state");
+        state.fatal.is_some()
+    });
+    let frame = streams[0]
+        .recv_timeout(Duration::from_secs(1))
+        .expect("queued output remains drainable after fatal");
+    assert_eq!(frame.sequence(), 1);
+    assert!(matches!(
+        streams[0].recv_timeout(Duration::from_secs(1)),
+        Err(VencError::WorkerFailed(_))
+    ));
+    assert!(matches!(
+        service.stop(),
+        Err(VencError::Backend(HantroError::UnexpectedAsicId(0)))
     ));
     drop(source_tx);
 }

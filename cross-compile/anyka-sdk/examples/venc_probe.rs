@@ -9,7 +9,7 @@
 use std::env;
 use std::error::Error;
 use std::fmt;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use std::thread;
@@ -20,7 +20,7 @@ use anyka_sdk::h264::rc::RcConfig;
 use anyka_sdk::isp::SensorCfg;
 use anyka_sdk::sys::ion::IonPool;
 use anyka_sdk::venc::hantro::{HantroDevice, HantroSession};
-use anyka_sdk::venc::{EncoderSpec, VencService, VencStream, VideoChannel};
+use anyka_sdk::venc::{EncoderSpec, VencService, VencStream, VideoChannel, output_buffer_bytes};
 use anyka_sdk::vi::{ChannelAttr, Rect, Resolution, Vi};
 
 const MAIN_WIDTH: u32 = 1280;
@@ -94,7 +94,7 @@ fn synthetic_mode(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
     let luma = width * height;
     let chroma = luma / 4;
     let input_size = luma + 2 * chroma;
-    let output_size = ((luma / 2).max(128 * 1024) + 7) & !7;
+    let output_size = output_buffer_bytes(&video);
     let mut input = pool.alloc(input_size)?;
     let mut output = pool.alloc(output_size)?;
     let mut file = File::create(&output_path)?;
@@ -325,6 +325,7 @@ fn camera_mode(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Err
         }
         main_file.flush()?;
         sub_file.flush()?;
+        print_worker_scheduling(cycle);
         let main_drops = main_stream.dropped_frames();
         let sub_drops = sub_stream.dropped_frames();
         let main_bytes = main_stats.bytes;
@@ -345,9 +346,57 @@ fn camera_mode(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Err
                 "cycle {cycle}: ION leak detected (free={free} baseline={baseline})"
             ));
         }
+        if main_drops != 0 || sub_drops != 0 {
+            return fail(format!(
+                "cycle {cycle}: dropped frames (main={main_drops} sub={sub_drops})"
+            ));
+        }
     }
     println!("wrote {main_path} and {sub_path}");
     Ok(())
+}
+
+fn print_worker_scheduling(cycle: u32) {
+    let Ok(tasks) = fs::read_dir("/proc/self/task") else {
+        println!("cycle {cycle}: worker scheduling unavailable (/proc/self/task)");
+        return;
+    };
+    let mut found = false;
+    for task in tasks.flatten() {
+        let tid = task.file_name();
+        let comm = fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+        let name = comm.trim();
+        if name != "venc-capture" && name != "venc-encode" {
+            continue;
+        }
+        let Ok(stat) = fs::read_to_string(task.path().join("stat")) else {
+            continue;
+        };
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+        let rt_priority = fields.get(37).and_then(|value| value.parse::<i64>().ok());
+        let policy = fields.get(38).and_then(|value| value.parse::<i32>().ok());
+        let policy_name = match policy {
+            Some(0) => "SCHED_OTHER",
+            Some(1) => "SCHED_FIFO",
+            Some(2) => "SCHED_RR",
+            Some(3) => "SCHED_BATCH",
+            Some(5) => "SCHED_IDLE",
+            _ => "unknown",
+        };
+        println!(
+            "cycle {cycle}: worker {name} tid={} policy={} ({policy_name}) rt_priority={}",
+            tid.to_string_lossy(),
+            policy.map_or_else(|| "?".to_string(), |value| value.to_string()),
+            rt_priority.map_or_else(|| "?".to_string(), |value| value.to_string()),
+        );
+        found = true;
+    }
+    if !found {
+        println!("cycle {cycle}: worker scheduling unavailable (threads not found)");
+    }
 }
 
 fn drain_ready(
@@ -360,10 +409,13 @@ fn drain_ready(
     intra_watch: &mut Option<u32>,
 ) -> Result<bool, Box<dyn Error>> {
     let mut progressed = false;
-    while stats.frames < limit {
-        let Some(frame) = stream.try_recv()? else {
-            break;
-        };
+    while let Some(frame) = stream.try_recv()? {
+        progressed = true;
+        if stats.frames >= limit {
+            // Keep draining past the requested count so a full queue on a
+            // finished stream cannot block the encode worker for the other.
+            continue;
+        }
         let data = frame.data();
         file.write_all(data)?;
         stats.frames += 1;
@@ -395,7 +447,6 @@ fn drain_ready(
             frame.sequence(),
             frame.timestamp_ms()
         );
-        progressed = true;
     }
     Ok(progressed)
 }
