@@ -1,7 +1,7 @@
 # Anyka SDK Rust replacement — design
 
 Date: 2026-12-31
-Status: accepted; H.264 backend implemented in `anyka-sdk`, hardware validation and daemon integration in progress
+Status: accepted; H.264 and AAC backends implemented in `anyka-sdk`, hardware/perf validation and daemon integration in progress
 Reference: `docs/reference/anyka-sdk-inventory.md`
 Deep dive: `docs/reference/anyka-codec-deep-dive.md`
 
@@ -13,18 +13,18 @@ keep the same video, OSD, imaging, live-audio, and event-audio behaviour while
 the daemon loses the C wrapper stack, its `--allow-shlib-undefined` link hacks,
 and its two IPC stubs.
 
-H.264 is planned as a Rust port/reuse of the public Hantro 8290 stack, not as
-an FFI dependency on `libakstreamenc`. The AAC encoder remains behind pinned FFI
-in the baseline: `libakaudiocodec`, with a separate later replacement spike.
-Everything else in the daemon's reachable vendor set is ported.
+H.264 is a Rust port of the public Hantro 8290 stack, not an FFI dependency on
+`libakstreamenc`. AAC-LC is a pure-Rust software encoder using `rusty_aac`
+2.3.1 (Apache-2.0), not an FFI dependency on `libakaudiocodec`. Both vendor
+codec FFI seams remain fallback-only until hardware and ARMv5TE validation
+passes. Everything else in the daemon's reachable vendor set is ported.
 
 ## Success
 
 - The C daemon can be replaced on the bench camera without changing the ONVIF
   process, sockets, shared-memory ring, or output streams.
-- The Rust daemon links no `libplat_*`, no `libmpi_*`, and no `libakstreamenc`.
-  The only remaining vendor codec library is `libakaudiocodec`, unless a later
-  AAC spike removes it.
+- The Rust daemon links no `libplat_*`, no `libmpi_*`, no `libakstreamenc`, and
+  no `libakaudiocodec` when the pure-Rust codecs are used.
 - Main/sub video and AAC audio survive start/stop cycles and a 24-hour run at
   least as well as the C daemon.
 - `libakv_encode`, `libplat_drv`, `libplat_venc_cb`, `libplat_ipcsrv`, the
@@ -36,7 +36,7 @@ Everything else in the daemon's reachable vendor set is ported.
 - Porting every exported SDK function. Only the reachable daemon surface and the
   transitive helpers it needs are in scope.
 - Writing a new H.264 or AAC encoder from scratch. H.264 reuses the public
-  Hantro 8290 implementation; an AAC replacement remains a later spike.
+  Hantro 8290 implementation; AAC-LC reuses `rusty_aac`.
 - Changing ONVIF services, PTZ, Wi-Fi, anyka-init, or WebUI behaviour.
 - Changing the daemon-to-onvif-rust protocol or ring-buffer layout in this
   project.
@@ -88,7 +88,8 @@ Folding the daemon into `onvif-rust` can be considered after the SDK is stable.
 
 - `cross-compile/anyka-sdk/` — new library crate. It owns Linux interfaces,
   hardware session state, frame ownership, the Hantro 8290 H.264 backend, and
-  the AAC FFI seam. It knows nothing about ONVIF or the daemon protocol.
+  the pure-Rust AAC-LC encoder. It knows nothing about ONVIF or the daemon
+  protocol.
 - `cross-compile/vendor-daemon-rs/` — new binary crate, introduced at cutover.
   It owns the control socket, frame sockets, shared-memory ring, and the daemon
   command semantics. Its package name avoids colliding with the C directory; its
@@ -107,8 +108,8 @@ src/
   vpss/             ISP wrappers, OSD user params, masks where needed
   venc/             capture/encode service, Hantro 8290 H.264, stream queue
   osd/              glyph/font rasterisation and OSD regions
-  audio/            AI/AO PCM paths and AAC stream wrapper
-  codec/            AAC FFI; libakstreamenc FFI fallback only
+  audio/            AI/AO PCM paths and the pure-Rust AAC-LC encoder
+  codec/            FFI fallback seams only
 ```
 
 `sys` and `codec` are the only modules allowed to contain `unsafe`; low-level
@@ -158,14 +159,14 @@ the CPU while the core writes slice NALs. `libxmvenc` is a code reference only.
 `libakstreamenc` stays behind the FFI wrapper documented in the deep dive only
 as a fallback until the public port is validated on the bench camera.
 
-`codec::audiocodec` wraps only the AAC encoder path of `libakaudiocodec.so`
-V1.16.00 (`_SD_Encode_*`). No decoder or filter symbols are linked from Rust.
-
-For AAC, the wrapper enforces one-time initialisation and the same locking order
-as `libmpi_aenc`; Rust callbacks passed into C never unwind, and the library
-version/hash and ABI are pinned. For H.264, the chosen public source revision
-is pinned and its register/header code is rechecked against the Anyka driver
-before use.
+AAC-LC is implemented in `audio::aac` on `rusty_aac` 2.3.1 (Apache-2.0, scalar,
+no C/FFI). It takes interleaved 16-bit PCM, applies the vendor default bitrate
+table, and emits raw AAC access units or 7-byte-header ADTS frames. Encoding is
+streaming with the crate's two-frame lookahead; tests validate frame cadence,
+raw/ADTS output and decoding at 8 kHz mono and 48 kHz stereo. A
+`libakaudiocodec` FFI fallback is kept only until ARMv5TE real-time performance
+and low-bitrate quality are validated; no decoder or filter symbols are linked
+from Rust.
 
 ### Error handling, logging, and protocol
 
@@ -234,7 +235,8 @@ accounting cannot disagree.
 1. Adopt the public Hantro 8290 stack for H.264 by porting the GPL
    `ak-venc` H.264/rate-control/register code to Rust and driving it through
    UIO/ION. `libxmvenc` is a reference; `libakstreamenc` FFI is the fallback.
-2. Keep the AAC encoder behind `libakaudiocodec` FFI for this project, with a
-   later AAC-only replacement spike (`rusty_aac` or similar).
+2. Adopt the pure-Rust AAC-LC encoder (`rusty_aac` 2.3.1) in `anyka-sdk`, with
+   `libakaudiocodec` FFI as fallback until ARMv5TE performance and quality
+   validation pass.
 3. Keep `vendor-daemon` as a separate process and preserve its IPC ABI through
    the port, rather than folding it into `onvif-rust` now.

@@ -181,10 +181,10 @@ needs `libmpi_osd` or the `libplat_ipcsrv` registration.
 - Port the used `/dev/akpcm_cdev1` (AI) and `/dev/akpcm_cdev0` (AO) ioctl
   paths: open, format, gain/volume, source, speaker, start/stop, buffer reset,
   frame send/read, and play-status.
-- Implement AAC encode through a narrow `codec::audiocodec` wrapper using
-  `_SD_Encode_Open`, `_SD_Encode`, `_SD_Encode_SetFramHeadFlag`, and
-  `_SD_Encode_Close`. Keep the AAC wrapper's 1024-sample buffering, 7-byte ADTS
-  header (16-bit PCM), list-of-frames semantics, and release rule.
+- Keep the AAC-LC encoder in `anyka-sdk::audio::aac` on `rusty_aac` 2.3.1
+  (streaming, 16-bit interleaved PCM, raw AAC access units or 7-byte ADTS
+  frames, vendor default bitrates). Keep the `libakaudiocodec` FFI wrapper only
+  as a fallback if ARMv5TE real-time performance or low-bitrate quality fails.
 - Use the daemon's no-resample audio path: shipped AI/AO open the filter only
   when resampling is enabled, and the daemon disables it. Equal-rate PCM is a
   pass-through; do not port `libakaudiofilter`. A later feature that enables
@@ -226,9 +226,9 @@ the new path; `libakaudiofilter` is not loaded.
 - All functional checks pass with the Rust daemon in slot B and the C daemon
   still available in slot A for rollback.
 - A 24-hour soak passes without leak, wedge, or unexpected restart.
-- `libplat_*`, `libmpi_*`, `libakstreamenc`, and the diagnostic stubs are gone
-  from the Rust daemon's link line; only `libakaudiocodec` remains as a vendor
-  library (unless the AAC spike has removed it), plus its libc dependencies.
+- `libplat_*`, `libmpi_*`, `libakstreamenc`, `libakaudiocodec`, and the
+  diagnostic stubs are gone from the Rust daemon's link line when the pure-Rust
+  codecs pass validation; only an explicitly enabled FFI fallback may remain.
 - The C daemon has not been deleted yet in this phase's first commit.
 
 ## Phase 7 — Remove the C stack and retire this plan
@@ -237,17 +237,17 @@ the new path; `libakaudiofilter` is not loaded.
 
 - After one stable fleet release, remove the C vendor-daemon sources and the
   unused vendor libraries from `cross-compile/vendor-daemon/lib/`, the build,
-  and the SD-card payload. Keep only `libakaudiocodec` (if the baseline still
-  uses it) and the required loader/libc runtime files; H.264 is handled by the
-  public Hantro 8290 port.
+  and the SD-card payload. Keep only an explicitly enabled codec FFI fallback,
+  if one is still used, and the required loader/libc runtime files; H.264 and
+  AAC-LC are handled by the Rust backends.
 - Remove stale comments and docs that imply the C daemon or the 18-library link
   set still exists. Update `video-flow.md` and the new inventory where facts
   changed.
 - Move deviations and actual outcomes into the design's Implementation
   outcome section, then delete this plan file in the shipping commit, as
   required by the repository documentation policy.
-- Open separate designs only if needed: (a) an AAC replacement project or
-  (b) folding the daemon into `onvif-rust`. The H.264 reuse is part of this plan.
+- Open separate designs only if needed for folding the daemon into
+  `onvif-rust`; the H.264 and AAC codec reuse is part of this plan.
 
 **Exit**
 
@@ -257,11 +257,9 @@ describe the shipped architecture.
 
 ## Optional follow-ups (not part of this plan's exit)
 
-- Benchmark a pure-Rust AAC-LC encoder such as
-  [`rusty_aac`](https://crates.io/crates/rusty_aac) against the vendor AAC encoder
-  on ARMv5TE: CPU, memory, output conformance, and quality at the daemon's low
-  mono bitrates. A pass would allow a separate design that removes
-  `libakaudiocodec` entirely.
+- Validate the implemented `rusty_aac` AAC-LC encoder on ARMv5TE before
+  removing the `libakaudiocodec` FFI fallback: real-time CPU, memory, output
+  conformance, and quality at the daemon's low mono bitrates.
 - If the preferred public Hantro 8290 port cannot be validated, fall back to
   the `libakstreamenc` FFI wrapper in Phase 3; do not write a new H.264 encoder
   from scratch.

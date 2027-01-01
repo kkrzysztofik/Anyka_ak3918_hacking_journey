@@ -2,21 +2,23 @@
 
 Date: 2026-12-31
 Companion: `docs/reference/anyka-sdk-inventory.md`
-Status: binary analysis; no implementation started
+Status: binary analysis plus H.264/AAC Rust implementation in `anyka-sdk`
 
 ## Verdict
 
 | Component | Shipped | What it is | Rust replacement verdict |
 |---|---|---|---|
 | `libakstreamenc` | V1.10.07 | full H.264/JPEG encoder + HX280 ASIC controller | replace with a public Hantro 8290 implementation; FFI is the fallback |
-| `libakaudiocodec` | V1.16.00 | 1 MB codec pack; daemon needs only AAC-LC encode | keep behind FFI for baseline; AAC-only replacement is a credible later spike |
+| `libakaudiocodec` | V1.16.00 | 1 MB codec pack; daemon needs only AAC-LC encode | replace AAC-LC with pure-Rust `rusty_aac`; FFI fallback remains |
 | `libplat_vi` + `libakispsdk` | V2.3.01 / ioctl wrapper | V4L2 capture, sensor/ISP setup, 94 ISP ioctl wrappers | port to Rust; the surface is wide but mechanical |
 | `libplat_ai` / `libplat_ao` | V2.5.03 / V1.2.02 | PCM devices plus optional filter | port PCM; drop `libakaudiofilter` for the daemon's disabled-filter configuration |
 
 ## What the Rust tree currently supplies
 
-As of this review, the `cross-compile` workspace has no H.264 or AAC encoder and no
-codec crate in `Cargo.lock`:
+At the initial review the `cross-compile` workspace had no H.264 or AAC encoder
+and no codec crate in `Cargo.lock`. The new `anyka-sdk` crate now supplies both
+backends; the older libraries below still only parse, packetize, or exercise
+the vendor daemon:
 
 - `streaming-lib/src/codec/h264/{sps.rs,pps.rs}` parse SPS/PPS; the SPS/PPS
   writers are `#[cfg(test)]` test builders, not a frame encoder.
@@ -27,7 +29,7 @@ codec crate in `Cargo.lock`:
   ADTS/Annex-B test data, not encoded audio/video.
 - `onvif-rust/src/platform/anyka/{video_encoder.rs,audio_encoder.rs}` are IPC/SDK
   clients for the vendor daemon, not encoders.
-- The only codec-adjacent external tool is host-side `ffmpeg-sidecar` in
+- The only codec-adjacent external tool was host-side `ffmpeg-sidecar` in
   `validation/rust`, used to validate streams, not to encode on the camera.
 
 So the statement that the repo already contains most of H.264/AAC is not true for
@@ -279,17 +281,20 @@ control work is needed for AAC.
 ### Replacement outlook
 
 Unlike the video encoder, the AAC encoder is a separable ~120 KB fixed-point
-component inside a much larger pack. Replacing only AAC would remove the whole
-1 MB codec library from the daemon payload. The current ecosystem now has a
-pure-Rust AAC-LC encoder candidate, [`rusty_aac`](https://crates.io/crates/rusty_aac)
-(v2.3.1, Apache-2.0): it has a scalar fallback, all standard AAC sample rates,
-mono to 5.1, ADTS output, and streaming support.
+component inside a much larger pack. Replacing only AAC removes the whole 1 MB
+codec library from the daemon payload. `anyka-sdk::audio::aac` now implements
+AAC-LC with [`rusty_aac`](https://crates.io/crates/rusty_aac) 2.3.1
+(Apache-2.0, scalar build): interleaved 16-bit PCM input, the nine vendor
+sample rates, mono/stereo, vendor default bitrates, raw AAC access units or
+7-byte ADTS frames, and streaming output. Host tests decode the 8 kHz mono and
+48 kHz stereo output, and `ffprobe`/`ffmpeg` accept the `aac_probe` files.
 
-It is not yet validated here: it is new, uses floating point, has not been
-benchmarked on the ARMv5TE target, and its quality at low mono bitrates
-(16–32 kbps) needs measurement against the vendor encoder. Treat it as a
-separate spike after the wrapper port, not a dependency of this plan. The
-baseline remains FFI to `libakaudiocodec`.
+It is not yet validated on the camera: the crate uses floating point, has not
+been benchmarked on the ARMv5TE target, and its quality at low mono bitrates
+(16–32 kbps) needs comparison with the vendor encoder. Streaming uses a
+two-frame lookahead (256 ms at 8 kHz), so the audio path inherits that latency.
+Keep the `libakaudiocodec` FFI wrapper as the fallback until real-time
+performance and output quality are measured on the target.
 
 The repository's `libakaudiocodec.a` archive has per-codec object files and
 shows the AAC encoder object split, but the archive's `aacenc.o` sizes are not
@@ -380,5 +385,6 @@ its `R_ARM_ABS32`/`R_ARM_RELATIVE` relocations, not from the older header.
   table before enabling the Rust FFI layer.
 - A direct A/B decode of the AAC/VENC output against the C daemon; do not
   assume bit-identical compressed frames.
-- If the AAC replacement spike is taken: CPU/memory and audio quality at the
-  daemon's mono low-bitrate settings on an actual ARMv5TE camera.
+- Validate the implemented pure-Rust AAC encoder on an actual ARMv5TE camera:
+  real-time CPU/memory and audio quality at the daemon's mono low-bitrate
+  settings.

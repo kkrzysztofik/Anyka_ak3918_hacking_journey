@@ -1,0 +1,22 @@
+# Third-party notices
+
+The H.264 implementation in this crate is ported from the Anyka `ak-venc`
+driver in OpenIPC/linux:
+
+  https://github.com/OpenIPC/linux/tree/anyka-ak3918ev300/drivers/media/platform/anyka
+
+Copyright (C) 2026 Alex Zhang <alex@osqdu.org>
+SPDX-License-Identifier: GPL-2.0-or-later
+
+The H.264 register field descriptions were generated from the vendor
+`libakstreamenc` register map by the same project.
+
+The AAC-LC encoder uses the `rusty_aac` crate, version 2.3.1:
+
+  https://crates.io/crates/rusty_aac
+  https://github.com/Remade-With-Rust/remade_ffmpeg_rs
+
+Copyright Mata Network <https://www.mata.network>
+SPDX-License-Identifier: Apache-2.0
+
+`rusty_aac` is used with its scalar-only build (`default-features = false`).

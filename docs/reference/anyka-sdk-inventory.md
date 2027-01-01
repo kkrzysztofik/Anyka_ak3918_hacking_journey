@@ -38,13 +38,13 @@ and the reachable libraries gives a different picture:
 | `libakispsdk` | ioctl wrapper | `component/ispsdk_lib` V3.1.02 | opens `/dev/isp_char`, one ioctl per API | direct Rust ioctls |
 | `libplat_vi` | V2.3.01 | platform V1.0.05; UVC V2.0.00 | sensor config, V4L2 capture, ISP/VI state, frames | port; shipped binary is the truth |
 | `libplat_vpss` | V2.1.03 | platform V1.2.1 | ISP wrappers, OSD/mask/motion wrappers | port the used subset |
-| `libmpi_venc` | V2.2.06 | platform V1.0.11 (software encoder); UVC V2.0.12 (hardware encoder) | capture/encode orchestration, stream queue | port orchestration; FFI to hardware encoder |
+| `libmpi_venc` | V2.2.06 | platform V1.0.11 (software encoder); UVC V2.0.12 (hardware encoder) | capture/encode orchestration, stream queue | port orchestration; use the pure-Rust H.264 backend (FFI fallback only) |
 | `libmpi_osd` | V1.1.03 | platform V1.1.03 matches | OSD drawing/font/DMA memory | port |
 | `libplat_ai` | V2.5.03 | platform V1.3.06 | microphone PCM capture | port PCM path; avoid filter where possible |
 | `libplat_ao` | V1.2.02 | platform V1.2.02 matches | speaker PCM playback | port |
-| `libmpi_aenc` | V2.2.12 | platform V1.1.09; UVC V2.1.03 | AAC encode stream wrapper | port wrapper; FFI to codec |
+| `libmpi_aenc` | V2.2.12 | platform V1.1.09; UVC V2.1.03 | AAC encode stream wrapper | port wrapper; use the pure-Rust AAC-LC encoder |
 | `libakstreamenc` | V1.10.07 | no source; UVC header V1.9.18 | hardware H.264/JPEG encoder + bitstream | replace with public Hantro 8290 stack; FFI fallback |
-| `libakaudiocodec` | V1.16.00 | no source; UVC header V1.15.00 | audio codec pack | keep AAC encode behind FFI |
+| `libakaudiocodec` | V1.16.00 | no source; UVC header V1.15.00 | audio codec pack | AAC-LC via pure-Rust `rusty_aac`; FFI fallback remains |
 | `libplat_ipcsrv` | — | platform | SDK diagnostic command server | drop; daemon never starts a server |
 | `libakaudiofilter` | V1.13.09 | no source | AEC/NR/AGC/resampler/ASLC/EQ | drop; shipped AI opens it only when resampling is enabled, which the daemon disables |
 
@@ -194,11 +194,11 @@ modules of one crate, not separate crates.
   is enabled. The daemon calls `ak_ai_set_resample(...DISABLE)` first, so
   `libakaudiofilter` is not opened. See the deep dive.
 - `libakaudiocodec` is a 1.0 MB codec pack with 1136 dynamic exports. The daemon
-  only needs AAC encode; keeping the pack behind FFI is the baseline. AAC encode
-  is software fixed-point code, with no hardware AAC path in the SDK/firmware;
-  the codec's only `/dev/mem` use is the chip-ID check. The AAC encoder itself
-  is a small, separable subset; a pure-Rust replacement is a later spike, not
-  part of this port.
+  only needs AAC encode. AAC encode is software fixed-point code, with no
+  hardware AAC path in the SDK/firmware; the codec's only `/dev/mem` use is the
+  chip-ID check. `anyka-sdk::audio::aac` now replaces AAC-LC with the pure-Rust
+  `rusty_aac` encoder; the FFI pack remains only as a fallback until ARMv5TE
+  performance and low-bitrate quality are validated.
 
 ### Diagnostic IPC, stubs, and dead weight
 
@@ -259,4 +259,3 @@ Representative decompiled entry points (REA/Ghidra):
 - Exact frame plane/layout, stride, and timestamp units returned by VI.
 - OSD and encoder DMA ownership, cache maintenance, and physical alignment.
 - Thread priorities, stack sizes, and whether any call blocks indefinitely.
-
