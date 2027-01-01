@@ -64,10 +64,10 @@ fn load_from_file(path: &Path, size: u64) -> Result<SensorCfg, IspError> {
 fn load_from_directory(path: &Path) -> Result<SensorCfg, IspError> {
     let sensor_id = read_sensor_id()?;
     let style_id = read_style_id()?;
-    let sensor_if = fs::read_to_string(SENSOR_IF_PATH).map_err(|source| IspError::ConfigIo {
-        path: PathBuf::from(SENSOR_IF_PATH),
-        source,
-    })?;
+    let sensor_if = sensor_interface_text(
+        fs::read_to_string(SENSOR_IF_PATH),
+        Path::new(SENSOR_IF_PATH),
+    )?;
     let entries = fs::read_dir(path).map_err(|source| IspError::ConfigIo {
         path: path.to_path_buf(),
         source,
@@ -112,6 +112,20 @@ fn load_from_directory(path: &Path) -> Result<SensorCfg, IspError> {
         }
     }
     Err(IspError::NoMatchingConfig(path.to_path_buf()))
+}
+
+fn sensor_interface_text(
+    result: Result<String, io::Error>,
+    path: &Path,
+) -> Result<String, IspError> {
+    match result {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(source) => Err(IspError::ConfigIo {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 fn read_sensor_id() -> Result<u32, IspError> {

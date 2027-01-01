@@ -4,6 +4,7 @@ use crate::isp::SensorCfg;
 use crate::isp::modules::{
     MODULE_HEADER_SIZE, MODULE_MAX_SIZE, MODULE_SPECS, SENSOR_MODULE_ID, spec,
 };
+use std::io;
 use std::path::Path;
 
 const SENSOR_ID: u32 = 0x1084;
@@ -266,4 +267,29 @@ fn test_sensor_cfg_load_reports_io_error() {
 fn test_module_helpers_are_imported_for_fixture_assumptions() {
     assert_eq!(MODULE_HEADER_SIZE, 4);
     assert_eq!(spec(0).map(|s| s.len), Some(186));
+}
+
+#[test]
+fn test_sensor_interface_defaults_to_dvp_when_absent() {
+    assert_eq!(
+        sensor_interface_text(Ok("mipi1".to_string()), Path::new("/x")).expect("present"),
+        "mipi1"
+    );
+    assert_eq!(
+        sensor_interface_text(
+            Err(io::Error::from(io::ErrorKind::NotFound)),
+            Path::new("/x")
+        )
+        .expect("missing hint"),
+        ""
+    );
+    assert!(matches!(
+        sensor_interface_text(
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            Path::new("/x")
+        ),
+        Err(IspError::ConfigIo { .. })
+    ));
+    assert!(candidate_matches("isp_gc1084.conf", ""));
+    assert!(candidate_matches("isp_mipi_1_x.conf", "mipi1"));
 }
