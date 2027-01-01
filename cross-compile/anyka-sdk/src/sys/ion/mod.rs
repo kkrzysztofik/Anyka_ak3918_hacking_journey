@@ -12,6 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
@@ -91,6 +92,31 @@ pub enum IonError {
     InvalidSize,
     #[error("buffer size or address exceeds the 32-bit physical address space")]
     TooLarge,
+    #[error("another ION pool already owns the reserved region")]
+    PoolAlreadyClaimed,
+}
+
+static POOL_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+struct PoolClaim;
+
+impl PoolClaim {
+    fn acquire() -> Result<Self, IonError> {
+        POOL_CLAIMED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self)
+            .map_err(|_| IonError::PoolAlreadyClaimed)
+    }
+}
+
+impl Drop for PoolClaim {
+    fn drop(&mut self) {
+        POOL_CLAIMED.store(false, Ordering::Release);
+    }
+}
+
+fn claim_pool() -> Result<PoolClaim, IonError> {
+    PoolClaim::acquire()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +190,7 @@ struct PoolInner {
     free: Mutex<FreeList>,
     ion_file: File,
     handle: *mut c_void,
+    _claim: PoolClaim,
 }
 
 // SAFETY: the mapping and ION handle are immutable for the life of the pool;
@@ -196,6 +223,7 @@ impl IonPool {
     /// anywhere in it; DMA would then overwrite that process's buffers. With a
     /// cap set, the caller must ensure this is the region's first user.
     pub fn new() -> Result<Self, IonError> {
+        let claim = claim_pool()?;
         let reserved_text = fs::read_to_string(RESERVED_SIZE_PATH)?;
         let reserved = parse_reserved(&reserved_text).ok_or(IonError::InvalidReservedSize {
             path: RESERVED_SIZE_PATH,
@@ -273,6 +301,7 @@ impl IonPool {
             free: Mutex::new(FreeList::new(len)),
             ion_file,
             handle,
+            _claim: claim,
         });
         Ok(Self { inner })
     }
@@ -328,6 +357,10 @@ pub struct IonBuffer {
 // SAFETY: the mapping is stable and owned by the pool; moving the buffer
 // between threads does not alias it through any other owner.
 unsafe impl Send for IonBuffer {}
+// SAFETY: shared access only exposes read-only slices and addresses through
+// `&self`; mutable access requires `&mut IonBuffer`, and the mapping stays
+// alive through the pool `Arc` for the buffer's lifetime.
+unsafe impl Sync for IonBuffer {}
 
 impl IonBuffer {
     pub fn phys(&self) -> u32 {
