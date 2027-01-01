@@ -4,6 +4,7 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::io;
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -220,6 +221,19 @@ pub(crate) trait EncodeBackend: Send {
         input: HantroInput,
         timeout: Duration,
     ) -> Result<EncodedPayload, VencError>;
+    fn request_intra(&mut self, session: usize);
+    fn reconfigure(&mut self, session: usize, rc: RcConfig) -> Result<(), VencError>;
+}
+
+enum ControlMessage {
+    RequestIntra {
+        stream: usize,
+    },
+    Reconfigure {
+        stream: usize,
+        rc: RcConfig,
+        reply: mpsc::SyncSender<Result<(), VencError>>,
+    },
 }
 
 struct StreamState {
@@ -234,6 +248,7 @@ struct ServiceState {
     shutdown: bool,
     fatal: Option<String>,
     streams: Vec<StreamState>,
+    controls: VecDeque<ControlMessage>,
     next_stream: usize,
 }
 
@@ -249,6 +264,7 @@ impl ServiceShared {
                 shutdown: false,
                 fatal: None,
                 streams,
+                controls: VecDeque::new(),
                 next_stream: 0,
             }),
             cv: Condvar::new(),
@@ -277,6 +293,16 @@ impl ServiceShared {
         for stream in &mut state.streams {
             stream.input.clear();
             stream.output.clear();
+        }
+        let fatal_message = state.fatal.clone();
+        while let Some(control) = state.controls.pop_front() {
+            if let ControlMessage::Reconfigure { reply, .. } = control {
+                let error = match &fatal_message {
+                    Some(message) => VencError::WorkerFailed(message.clone()),
+                    None => VencError::StreamClosed,
+                };
+                let _ = reply.send(Err(error));
+            }
         }
         drop(state);
         self.cv.notify_all();
@@ -314,6 +340,18 @@ struct Job {
     channel: VideoChannel,
     input_bytes: usize,
     frame: SourceFrame,
+}
+
+fn process_controls(backend: &mut dyn EncodeBackend, state: &mut ServiceState) {
+    while let Some(control) = state.controls.pop_front() {
+        match control {
+            ControlMessage::RequestIntra { stream } => backend.request_intra(stream),
+            ControlMessage::Reconfigure { stream, rc, reply } => {
+                let result = backend.reconfigure(stream, rc);
+                let _ = reply.send(result);
+            }
+        }
+    }
 }
 
 fn next_job(state: &mut ServiceState) -> Option<Job> {
@@ -370,6 +408,7 @@ fn encode_worker(
                 if state.shutdown {
                     return Ok(());
                 }
+                process_controls(backend.as_mut(), &mut state);
                 if let Some(job) = next_job(&mut state) {
                     break job;
                 }
@@ -530,6 +569,20 @@ impl EncodeBackend for HantroBackend {
             intra: done.intra,
         })
     }
+
+    fn request_intra(&mut self, session: usize) {
+        if let Some(session) = self.sessions.get_mut(session) {
+            session.request_intra();
+        }
+    }
+
+    fn reconfigure(&mut self, session: usize, rc: RcConfig) -> Result<(), VencError> {
+        let session = self
+            .sessions
+            .get_mut(session)
+            .ok_or(VencError::UnknownEncoder(EncoderId(session)))?;
+        Ok(session.reconfigure(rc)?)
+    }
 }
 /// Shared VENC capture/encode service.
 pub struct VencService {
@@ -661,6 +714,15 @@ pub struct VencStream {
 }
 
 impl VencStream {
+    fn checked_index(&self, state: &ServiceState) -> Result<usize, VencError> {
+        let index = self.id.index();
+        if index < state.streams.len() {
+            Ok(index)
+        } else {
+            Err(VencError::UnknownEncoder(self.id))
+        }
+    }
+
     /// Identifier of this stream within its service.
     pub fn id(&self) -> EncoderId {
         self.id
@@ -726,6 +788,51 @@ impl VencStream {
         Ok(None)
     }
 
+    /// Request that the next encoded frame on this stream is an IDR/intra frame.
+    pub fn request_intra(&self) -> Result<(), VencError> {
+        let mut state = self.shared.lock()?;
+        let index = self.checked_index(&state)?;
+        if let Some(message) = &state.fatal {
+            return Err(VencError::WorkerFailed(message.clone()));
+        }
+        if state.shutdown {
+            return Err(VencError::StreamClosed);
+        }
+        state
+            .controls
+            .push_back(ControlMessage::RequestIntra { stream: index });
+        drop(state);
+        self.shared.cv.notify_all();
+        Ok(())
+    }
+
+    /// Apply new rate-control and GOP settings from the next frame on.
+    ///
+    /// Blocks until the encode worker validates the configuration and returns
+    /// its result. A rejected configuration leaves the stream running with
+    /// its previous settings.
+    pub fn reconfigure(&self, rc: RcConfig) -> Result<(), VencError> {
+        let (reply, response) = mpsc::sync_channel(1);
+        {
+            let mut state = self.shared.lock()?;
+            let index = self.checked_index(&state)?;
+            if let Some(message) = &state.fatal {
+                return Err(VencError::WorkerFailed(message.clone()));
+            }
+            if state.shutdown {
+                return Err(VencError::StreamClosed);
+            }
+            state.controls.push_back(ControlMessage::Reconfigure {
+                stream: index,
+                rc,
+                reply,
+            });
+        }
+        self.shared.cv.notify_all();
+        response
+            .recv()
+            .map_err(|_| VencError::WorkerFailed("encoder worker stopped before replying".into()))?
+    }
     /// Number of input frames dropped for this stream because its queue was full.
     pub fn dropped_frames(&self) -> u64 {
         self.shared
