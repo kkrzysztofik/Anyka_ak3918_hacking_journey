@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Capture real sensor frames through the Rust VI/ISP path.
+//!
+//! Usage: vi_probe [config_path] [frames] [cycles]
+
+use std::env;
+use std::error::Error;
+use std::fmt;
+use std::path::Path;
+use std::time::Duration;
+
+use anyka_sdk::isp::SensorCfg;
+use anyka_sdk::sys::ion::IonPool;
+use anyka_sdk::vi::{ChannelAttr, Rect, Resolution, Vi};
+
+#[derive(Debug)]
+struct ProbeError(String);
+
+impl fmt::Display for ProbeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl Error for ProbeError {}
+
+fn fail<T>(message: impl Into<String>) -> Result<T, Box<dyn Error>> {
+    Err(Box::new(ProbeError(message.into())))
+}
+
+fn channel_len(width: u32, height: u32) -> u64 {
+    u64::from(width) * u64::from(height) * 3 / 2
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn min_max(bytes: &[u8]) -> Option<(u8, u8)> {
+    let mut iter = bytes.iter();
+    let first = *iter.next()?;
+    let mut min = first;
+    let mut max = first;
+    for &byte in iter {
+        if byte < min {
+            min = byte;
+        }
+        if byte > max {
+            max = byte;
+        }
+    }
+    Some((min, max))
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut args = env::args().skip(1);
+    let config_path = args.next().unwrap_or_else(|| "/data/sensor".to_string());
+    let frames = match args.next() {
+        Some(value) => value.parse::<u32>()?,
+        None => 10,
+    };
+    let cycles = match args.next() {
+        Some(value) => value.parse::<u32>()?,
+        None => 1,
+    };
+    if frames == 0 || cycles == 0 {
+        return fail("frames and cycles must be greater than zero");
+    }
+
+    let cfg = SensorCfg::load(Path::new(&config_path))?;
+    println!(
+        "config: {} (sensor 0x{:04x}, style {})",
+        cfg.source().display(),
+        cfg.sensor_id(),
+        cfg.style_id()
+    );
+    let pool = IonPool::new()?;
+    for cycle in 0..cycles {
+        let mut vi = Vi::open(&cfg, pool.clone())?;
+        for diagnostic in vi.isp_diagnostics() {
+            println!(
+                "cycle {cycle}: isp diagnostic module={} command=0x{:08x} errno={}",
+                diagnostic.module_id, diagnostic.command, diagnostic.errno
+            );
+        }
+        let sensor = vi.sensor_resolution()?;
+        println!("cycle {cycle}: sensor {}x{}", sensor.width, sensor.height);
+        let sub = Resolution {
+            width: 640,
+            height: 360,
+        };
+        let expected_main = channel_len(sensor.width, sensor.height);
+        let expected_sub = channel_len(sub.width, sub.height);
+        vi.set_channel_attr(ChannelAttr {
+            crop: Rect {
+                left: 0,
+                top: 0,
+                width: sensor.width,
+                height: sensor.height,
+            },
+            main: sensor,
+            sub,
+        })?;
+        vi.capture_on()?;
+
+        let mut previous: Option<(u64, u64, u64)> = None;
+        for _ in 0..frames {
+            let frame = vi.get_frame(Duration::from_secs(2))?;
+            if frame.main_len() as u64 != expected_main {
+                return fail(format!(
+                    "cycle {cycle}: main len {} != {expected_main}",
+                    frame.main_len()
+                ));
+            }
+            if frame.sub_len() as u64 != expected_sub {
+                return fail(format!(
+                    "cycle {cycle}: sub len {} != {expected_sub}",
+                    frame.sub_len()
+                ));
+            }
+            let main = frame.main();
+            let Some((min, max)) = min_max(main) else {
+                return fail(format!("cycle {cycle}: empty main frame"));
+            };
+            if min == max {
+                return fail(format!(
+                    "cycle {cycle}: uniform main frame (all bytes {min})"
+                ));
+            }
+            let hash = fnv1a64(main);
+            if let Some((previous_seq, previous_ts, previous_hash)) = previous {
+                if hash == previous_hash {
+                    return fail(format!(
+                        "cycle {cycle}: stale main frame (hash 0x{hash:016x})"
+                    ));
+                }
+                if frame.seq() <= previous_seq {
+                    return fail(format!(
+                        "cycle {cycle}: sequence did not increase ({} <= {previous_seq})",
+                        frame.seq()
+                    ));
+                }
+                if frame.timestamp_ms() <= previous_ts {
+                    return fail(format!(
+                        "cycle {cycle}: timestamp did not increase ({} <= {previous_ts})",
+                        frame.timestamp_ms()
+                    ));
+                }
+            }
+            println!(
+                "cycle {cycle}: seq={} ts_ms={} main_len={} sub_len={} hash=0x{hash:016x} min={min} max={max}",
+                frame.seq(),
+                frame.timestamp_ms(),
+                frame.main_len(),
+                frame.sub_len()
+            );
+            previous = Some((frame.seq(), frame.timestamp_ms(), hash));
+        }
+        vi.capture_off()?;
+        drop(vi);
+        let free = pool.free_bytes();
+        let capacity = pool.capacity();
+        println!("cycle {cycle}: pool free={free} capacity={capacity}");
+        if free != capacity {
+            return fail(format!(
+                "cycle {cycle}: ION pool leak (free={free}, capacity={capacity})"
+            ));
+        }
+    }
+    Ok(())
+}
