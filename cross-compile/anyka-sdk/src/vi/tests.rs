@@ -699,13 +699,22 @@ fn test_sensor_resolution_returns_cropcap_bounds_and_rejects_zero() {
 }
 
 #[test]
-fn test_channel_lengths_returns_configured_main_and_sub_lengths() {
+fn test_channel_geometry_returns_configured_main_and_sub_resolutions() {
     let (mut vi, _video_state, _allocator_state, _isp_state) = open_session();
-    assert!(matches!(vi.channel_lengths(), Err(ViError::NotConfigured)));
+    assert!(matches!(vi.channel_geometry(), Err(ViError::NotConfigured)));
     vi.set_channel_attr(live_attr()).expect("configure VI");
     assert_eq!(
-        vi.channel_lengths().expect("channel lengths"),
-        (1_382_400, 345_600)
+        vi.channel_geometry().expect("channel geometry"),
+        (
+            Resolution {
+                width: 1280,
+                height: 720,
+            },
+            Resolution {
+                width: 640,
+                height: 360,
+            },
+        )
     );
 }
 

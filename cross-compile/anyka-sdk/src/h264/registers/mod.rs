@@ -739,8 +739,10 @@ pub fn input_bytes(row_length: u32, height: u32) -> usize {
     if row_length == 0 || height == 0 || row_length & 1 != 0 || height & 1 != 0 {
         return 0;
     }
-    let luma = row_length as usize * height as usize;
-    luma + luma / 2
+    let Some(luma) = (row_length as usize).checked_mul(height as usize) else {
+        return 0;
+    };
+    luma.checked_add(luma / 2).unwrap_or(0)
 }
 
 pub fn input_apply(

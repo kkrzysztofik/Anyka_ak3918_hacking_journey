@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::h264::job::EncoderConfig;
+use crate::h264::job::{EncoderConfig, EncoderError};
 use crate::h264::rc::RcConfig;
 use crate::h264::registers::H8290Status;
 use crate::venc::hantro::{HantroError, HantroInput};
@@ -178,6 +178,16 @@ struct DropCounter {
     count: Arc<AtomicUsize>,
 }
 
+struct LiveCounter {
+    live: Arc<AtomicUsize>,
+}
+
+impl Drop for LiveCounter {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Drop for DropCounter {
     fn drop(&mut self) {
         self.count.fetch_add(1, Ordering::SeqCst);
@@ -221,6 +231,14 @@ fn frame(
     }
 }
 
+fn tracked_frame(live: &Arc<AtomicUsize>, sequence: u64) -> SourceFrame {
+    live.fetch_add(1, Ordering::SeqCst);
+    let guard: Arc<dyn Any + Send + Sync> = Arc::new(LiveCounter {
+        live: Arc::clone(live),
+    });
+    frame(0x1000, 192, 0x2000, 96, sequence, sequence, Some(guard))
+}
+
 fn wait_until(mut predicate: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(1);
     while !predicate() {
@@ -251,32 +269,18 @@ fn fill_output_queue(
             state.streams[0].output.len() == sequence
         });
     }
-    source_tx
-        .send(frame(0x1000, 192, 0x2000, 96, 5, 5, None))
-        .expect("send queued frame");
-    wait_until(|| {
-        let state = stream.shared.state.lock().expect("service state");
-        state.streams[0]
-            .input
-            .iter()
-            .any(|queued| queued.sequence == 5)
-    });
-    for sequence in 6..=10 {
+    for sequence in 5..=10 {
         source_tx
             .send(frame(0x1000, 192, 0x2000, 96, sequence, sequence, None))
             .expect("send overflow frame");
     }
     wait_until(|| {
         let state = stream.shared.state.lock().expect("service state");
-        state.streams[0].dropped_frames > 0
+        state.streams[0].dropped_frames == 6
     });
     let state = stream.shared.state.lock().expect("service state");
     assert_eq!(state.streams[0].output.len(), OUTPUT_QUEUE_CAPACITY);
-    assert_eq!(state.streams[0].input.len(), INPUT_QUEUE_CAPACITY);
-    assert_eq!(
-        state.streams[0].input.front().map(|queued| queued.sequence),
-        Some(5)
-    );
+    assert!(state.streams[0].input.is_empty());
     assert_eq!(
         backend_state.lock().expect("backend state").encodes.len(),
         OUTPUT_QUEUE_CAPACITY
@@ -621,12 +625,19 @@ fn test_output_backpressure_skips_full_stream_and_counts_input_drops() {
         .expect("try recv")
         .expect("queued frame");
     assert_eq!(first.sequence(), 1);
-    for expected in 2..=5 {
+    for expected in 2..=4 {
         let frame = streams[0]
             .recv_timeout(Duration::from_secs(1))
             .expect("frame after output space frees");
         assert_eq!(frame.sequence(), expected);
     }
+    source_tx
+        .send(frame(0x1000, 192, 0x2000, 96, 11, 11, None))
+        .expect("send recovery frame");
+    let resumed = streams[0]
+        .recv_timeout(Duration::from_secs(1))
+        .expect("stream resumes after queue drains");
+    assert_eq!(resumed.sequence(), 11);
     service.stop().expect("stop under backpressure");
     drop(source_tx);
 }
@@ -665,6 +676,14 @@ fn test_fatal_backend_error_reaches_streams_and_stop() {
     assert!(matches!(
         service.stop(),
         Err(VencError::Backend(HantroError::UnexpectedAsicId(0)))
+    ));
+    assert!(matches!(
+        streams[0].recv_timeout(Duration::from_millis(10)),
+        Err(VencError::StreamClosed)
+    ));
+    assert!(matches!(
+        streams[1].request_intra(),
+        Err(VencError::StreamClosed)
     ));
     drop(source_tx);
 }
@@ -956,23 +975,45 @@ fn test_controls_and_recv_after_stop_return_stream_closed() {
 }
 #[test]
 fn test_validate_spec_geometry_rejects_channel_mismatch() {
-    assert!(validate_spec_geometry(&[spec(VideoChannel::Main, 16, 8)], 192, 96).is_ok());
+    let main = Resolution {
+        width: 16,
+        height: 8,
+    };
+    let sub = Resolution {
+        width: 8,
+        height: 8,
+    };
+    assert!(validate_spec_geometry(&[spec(VideoChannel::Main, 16, 8)], main, sub).is_ok());
+    assert!(validate_spec_geometry(&[spec(VideoChannel::Sub, 8, 8)], main, sub).is_ok());
     assert!(matches!(
-        validate_spec_geometry(&[spec(VideoChannel::Main, 16, 8)], 96, 96),
+        validate_spec_geometry(&[spec(VideoChannel::Main, 8, 16)], main, sub),
         Err(VencError::ChannelMismatch {
             channel: VideoChannel::Main,
-            expected: 192,
-            actual: 96
+            spec_width: 8,
+            spec_height: 16,
+            spec_stride: 8,
+            channel_width: 16,
+            channel_height: 8,
         })
     ));
-    assert!(validate_spec_geometry(&[spec(VideoChannel::Sub, 8, 8)], 192, 96).is_ok());
+    let mut stride_spec = spec(VideoChannel::Main, 16, 8);
+    stride_spec.video.input_row_length = 32;
     assert!(matches!(
-        validate_spec_geometry(&[spec(VideoChannel::Sub, 8, 8)], 192, 192),
+        validate_spec_geometry(&[stride_spec], main, sub),
         Err(VencError::ChannelMismatch {
-            channel: VideoChannel::Sub,
-            expected: 96,
-            actual: 192
+            channel: VideoChannel::Main,
+            spec_width: 16,
+            spec_height: 8,
+            spec_stride: 32,
+            channel_width: 16,
+            channel_height: 8,
         })
+    ));
+    assert!(matches!(
+        validate_spec_geometry(&[spec(VideoChannel::Main, 65_536, 65_536)], main, sub),
+        Err(VencError::Backend(HantroError::Encode(
+            EncoderError::InvalidConfig
+        )))
     ));
 }
 
@@ -1151,5 +1192,154 @@ fn test_fatal_error_leaves_already_encoded_frames_drainable() {
         service.stop(),
         Err(VencError::Backend(HantroError::UnexpectedAsicId(0)))
     ));
+    assert!(matches!(
+        streams[0].recv_timeout(Duration::from_millis(10)),
+        Err(VencError::StreamClosed)
+    ));
     drop(source_tx);
+}
+#[test]
+fn test_filling_output_queue_clears_queued_input_and_counts_drops() {
+    let (source_tx, source_rx) = mpsc::channel();
+    let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
+    let source = FakeSource {
+        state: Arc::clone(&source_state),
+        frames: source_rx,
+    };
+    let (entered_tx, entered_rx) = mpsc::sync_channel(4);
+    let (release_tx, release_rx) = mpsc::channel();
+    let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
+    let backend = FakeBackend {
+        state: Arc::clone(&backend_state),
+        gate: Some(EncodeGate {
+            entered: entered_tx,
+            release: release_rx,
+        }),
+        reconfigure_gate: None,
+    };
+    let (mut service, streams) = VencService::start_with_parts(
+        Box::new(source),
+        Box::new(backend),
+        vec![spec(VideoChannel::Main, 16, 8)],
+    )
+    .expect("start service");
+    for sequence in 1..=3 {
+        source_tx
+            .send(frame(0x1000, 192, 0x2000, 96, sequence, sequence, None))
+            .expect("send fill frame");
+        assert_eq!(
+            entered_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("encode entered"),
+            0
+        );
+        release_tx.send(0).expect("release fill frame");
+        wait_until(|| {
+            let state = streams[0].shared.state.lock().expect("service state");
+            state.streams[0].output.len() == sequence as usize
+        });
+    }
+    source_tx
+        .send(frame(0x1000, 192, 0x2000, 96, 4, 4, None))
+        .expect("send filling frame");
+    assert_eq!(
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("filling encode entered"),
+        0
+    );
+    for sequence in 5..=6 {
+        source_tx
+            .send(frame(0x1000, 192, 0x2000, 96, sequence, sequence, None))
+            .expect("send queued frame");
+    }
+    wait_until(|| {
+        let state = streams[0].shared.state.lock().expect("service state");
+        state.streams[0].input.len() == INPUT_QUEUE_CAPACITY
+    });
+    release_tx.send(0).expect("release filling frame");
+    wait_until(|| {
+        let state = streams[0].shared.state.lock().expect("service state");
+        state.streams[0].output.len() == OUTPUT_QUEUE_CAPACITY
+            && state.streams[0].input.is_empty()
+            && state.streams[0].dropped_frames == 2
+    });
+    assert_eq!(
+        backend_state.lock().expect("backend state").encodes.len(),
+        OUTPUT_QUEUE_CAPACITY
+    );
+    service.stop().expect("stop service");
+    drop(source_tx);
+}
+
+#[test]
+fn test_full_output_releases_leases_so_three_streams_continue_with_four_slots() {
+    let (source_tx, source_rx) = mpsc::channel();
+    let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
+    let source = FakeSource {
+        state: Arc::clone(&source_state),
+        frames: source_rx,
+    };
+    let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
+    let backend = FakeBackend::new(Arc::clone(&backend_state));
+    let (mut service, streams) = VencService::start_with_parts(
+        Box::new(source),
+        Box::new(backend),
+        vec![
+            spec(VideoChannel::Main, 16, 8),
+            spec(VideoChannel::Sub, 8, 8),
+            spec(VideoChannel::Main, 16, 8),
+        ],
+    )
+    .expect("start service");
+    let live = Arc::new(AtomicUsize::new(0));
+    for sequence in 1..=OUTPUT_QUEUE_CAPACITY as u64 {
+        wait_until(|| live.load(Ordering::SeqCst) < 4);
+        source_tx
+            .send(tracked_frame(&live, sequence))
+            .expect("send initial frame");
+        let frame = streams[2]
+            .recv_timeout(Duration::from_secs(1))
+            .expect("healthy stream initial frame");
+        assert_eq!(frame.sequence(), sequence);
+        wait_until(|| {
+            let state = streams[0].shared.state.lock().expect("service state");
+            state.streams[0].output.len() == sequence as usize
+                && state.streams[1].output.len() == sequence as usize
+        });
+    }
+    for sequence in (OUTPUT_QUEUE_CAPACITY as u64 + 1)..=(OUTPUT_QUEUE_CAPACITY as u64 + 4) {
+        wait_until(|| live.load(Ordering::SeqCst) < 4);
+        source_tx
+            .send(tracked_frame(&live, sequence))
+            .expect("send frame with stalled streams");
+        let frame = streams[2]
+            .recv_timeout(Duration::from_secs(1))
+            .expect("healthy stream continues with stalled consumers");
+        assert_eq!(frame.sequence(), sequence);
+    }
+    wait_until(|| {
+        let state = streams[0].shared.state.lock().expect("service state");
+        state.streams[0].dropped_frames == 4 && state.streams[1].dropped_frames == 4
+    });
+    {
+        let state = streams[0].shared.state.lock().expect("service state");
+        for stalled in [0, 1] {
+            assert_eq!(state.streams[stalled].output.len(), OUTPUT_QUEUE_CAPACITY);
+            assert!(state.streams[stalled].input.is_empty());
+        }
+    }
+    assert_eq!(
+        backend_state
+            .lock()
+            .expect("backend state")
+            .encodes
+            .iter()
+            .filter(|(session, _, _)| *session != 2)
+            .count(),
+        OUTPUT_QUEUE_CAPACITY * 2
+    );
+    service.stop().expect("stop service");
+    drop(source_tx);
+    wait_until(|| live.load(Ordering::SeqCst) == 0);
 }

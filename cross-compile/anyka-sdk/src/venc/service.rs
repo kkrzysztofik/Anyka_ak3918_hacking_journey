@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use crate::h264::job::{EncoderConfig, EncoderError};
+use crate::h264::job::{EncoderConfig, EncoderError, validate_video};
 use crate::h264::rc::RcConfig;
 use crate::h264::registers::H8290Status;
 use crate::sys::ion::{IonBuffer, IonPool};
 use crate::sys::thread::spawn_worker;
-use crate::vi::{Vi, ViError, ViFrame};
+use crate::vi::{Resolution, Vi, ViError, ViFrame};
 
 use super::hantro::{HantroDevice, HantroError, HantroInput, HantroSession};
 
@@ -138,15 +138,21 @@ pub enum VencError {
     UnknownEncoder(EncoderId),
     /// An encoder spec does not match the configured VI channel geometry.
     #[error(
-        "encoder for {channel:?} needs {expected} bytes but the configured VI channel has {actual}"
+        "encoder for {channel:?} uses width {spec_width}, height {spec_height}, stride {spec_stride}; VI channel is {channel_width}x{channel_height}"
     )]
     ChannelMismatch {
         /// Channel configured by the encoder spec.
         channel: VideoChannel,
-        /// Bytes required by the encoder spec.
-        expected: usize,
-        /// Bytes of the configured VI channel slice.
-        actual: usize,
+        /// Coded width requested by the encoder spec.
+        spec_width: u32,
+        /// Coded height requested by the encoder spec.
+        spec_height: u32,
+        /// Effective input stride requested by the encoder spec.
+        spec_stride: u32,
+        /// Normalized width of the selected VI channel.
+        channel_width: u32,
+        /// Normalized height of the selected VI channel.
+        channel_height: u32,
     },
     /// The selected frame slice length does not match the encoder session.
     #[error("frame for {channel:?} has {actual} bytes; encoder needs {expected}")]
@@ -361,11 +367,13 @@ impl ServiceShared {
         }
         let mut pushed = false;
         for stream in &mut state.streams {
-            if stream.input.len() < INPUT_QUEUE_CAPACITY {
+            if stream.output.len() >= OUTPUT_QUEUE_CAPACITY
+                || stream.input.len() >= INPUT_QUEUE_CAPACITY
+            {
+                stream.dropped_frames = stream.dropped_frames.saturating_add(1);
+            } else {
                 stream.input.push_back(frame.clone());
                 pushed = true;
-            } else {
-                stream.dropped_frames = stream.dropped_frames.saturating_add(1);
             }
         }
         drop(state);
@@ -559,7 +567,14 @@ fn encode_worker_inner(
                 if state.shutdown {
                     return Ok(());
                 }
-                state.streams[stream].output.push_back(frame);
+                let stream_state = &mut state.streams[stream];
+                stream_state.output.push_back(frame);
+                if stream_state.output.len() >= OUTPUT_QUEUE_CAPACITY {
+                    let dropped = stream_state.input.len() as u64;
+                    stream_state.input.clear();
+                    stream_state.dropped_frames =
+                        stream_state.dropped_frames.saturating_add(dropped);
+                }
                 drop(state);
                 shared.cv.notify_all();
             }
@@ -693,36 +708,37 @@ impl EncodeBackend for HantroBackend {
         Ok(session.reconfigure(rc)?)
     }
 }
-fn expected_input_bytes(video: &EncoderConfig) -> Result<usize, VencError> {
-    let row = if video.input_row_length != 0 {
-        video.input_row_length
-    } else {
-        video.width
-    };
-    let bytes = crate::h264::registers::input_bytes(row, video.height);
-    if bytes == 0 {
-        return Err(HantroError::Encode(EncoderError::InvalidConfig).into());
-    }
-    Ok(bytes)
-}
-
 fn validate_spec_geometry(
     specs: &[EncoderSpec],
-    main_len: usize,
-    sub_len: usize,
+    main: Resolution,
+    sub: Resolution,
 ) -> Result<(), VencError> {
     for spec in specs {
-        let expected = expected_input_bytes(&spec.video)?;
-        let actual = match spec.channel {
-            VideoChannel::Main => main_len,
-            VideoChannel::Sub => sub_len,
+        validate_video(&spec.video)
+            .map_err(|error| VencError::Backend(HantroError::Encode(error)))?;
+        let stride = if spec.video.input_row_length != 0 {
+            spec.video.input_row_length
+        } else {
+            spec.video.width
         };
-        if expected != actual {
+        let channel = match spec.channel {
+            VideoChannel::Main => main,
+            VideoChannel::Sub => sub,
+        };
+        if stride != channel.width || spec.video.height != channel.height {
             return Err(VencError::ChannelMismatch {
                 channel: spec.channel,
-                expected,
-                actual,
+                spec_width: spec.video.width,
+                spec_height: spec.video.height,
+                spec_stride: stride,
+                channel_width: channel.width,
+                channel_height: channel.height,
             });
+        }
+        if crate::h264::registers::input_bytes(stride, spec.video.height) == 0 {
+            return Err(VencError::Backend(HantroError::Encode(
+                EncoderError::InvalidConfig,
+            )));
         }
     }
     Ok(())
@@ -751,8 +767,8 @@ impl VencService {
         if specs.is_empty() {
             return Err(VencError::NoEncoders);
         }
-        let (main_len, sub_len) = vi.channel_lengths()?;
-        validate_spec_geometry(&specs, main_len, sub_len)?;
+        let (main_geometry, sub_geometry) = vi.channel_geometry()?;
+        validate_spec_geometry(&specs, main_geometry, sub_geometry)?;
         let device = HantroDevice::open()?;
         let backend: Box<dyn EncodeBackend> = Box::new(HantroBackend::new(device, pool));
         let source: Box<dyn FrameSource> = Box::new(ViSource { vi });
@@ -846,6 +862,7 @@ impl VencService {
         };
         if let Ok(mut state) = self.shared.state.lock() {
             state.shutdown = true;
+            state.fatal = None;
             for stream in &mut state.streams {
                 stream.input.clear();
                 stream.output.clear();

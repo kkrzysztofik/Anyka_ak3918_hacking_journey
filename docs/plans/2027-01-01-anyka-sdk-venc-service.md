@@ -124,7 +124,7 @@
 - Add camera mode `venc_probe --vi <sensor-config> <output-prefix> [cycles] [frames]`, writing `<prefix>-main.h264` and `<prefix>-sub.h264`.
 
 - [ ] Add the camera mode: load `SensorCfg`, configure `Vi` main 1280x720 and sub 640x360, start `VencService` with main and sub `EncoderSpec`s, drain both `VencStream`s until each has `frames` frames, write both Annex B files, and print per-cycle encoded bytes, intra count, drop counts, and ION free/capacity.
-- [ ] In the camera mode, exercise `request_intra` and a valid `reconfigure` once during a cycle and print the resulting frame/intra information; a rejected reconfigure should be reported without killing the stream if the probe tests it.
+- [ ] In the camera mode, exercise `request_intra` and a valid `reconfigure` once during a cycle and print the resulting frame and intra information; a rejected reconfiguration should be reported without killing the stream if the probe tests it.
 - [ ] Support repeated cycles: each cycle opens a fresh `Vi` and service, encodes the requested frames, stops, drops, prints the pool free/capacity check, and exits nonzero on any error or leak.
 - [ ] Run package gates and the ARM release build of `vi_probe` and `venc_probe`.
 - [ ] Stop `vendor-daemon` via the supervisor, run the probe with at least 3 cycles and enough frames to exercise controls, restore the daemon, and verify health.

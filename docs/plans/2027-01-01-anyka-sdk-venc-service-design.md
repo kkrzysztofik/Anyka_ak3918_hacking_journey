@@ -19,14 +19,16 @@ daemon protocol.
 
 - Hand a captured `ViFrame` to the Hantro encoder without copying the input
   image: the encoder receives a physical address and length for the selected
-  main or sub slice.
+  main or sub channel slice.
 - Keep one capture worker and one encode worker. The capture worker owns the
   `Vi` session; the encode worker owns the Hantro device and all encoder
   sessions.
 - Give each encoder a bounded input queue and a bounded output queue. Input
   overflow drops the newest frame for that encoder and counts it; a full
   output queue makes the encode worker skip that stream without discarding an
-  encoded frame while other streams continue.
+  encoded frame while other streams continue. Dispatch also drops frames for a
+  full-output stream and the encoder clears its queued input when an output
+  queue fills, releasing capture leases.
 - Release a `ViFrame` lease only after every encoder that received it has
   finished with it.
 - Provide `EncodedFrame` values carrying owned Annex B bytes, the VI
@@ -143,9 +145,12 @@ Each service has exactly two workers:
   control messages, then round-robins across encoders that have queued input
   **and** room in their output queue (capacity four), validates the selected
   slice, calls the backend, and pushes the copied output. A stream whose
-  output queue is full is skipped while other streams continue; its input
-  queue overflows and counts drops. If no stream can be served, the worker
-  waits on the condition variable and rechecks controls on every wake. This
+  output queue is full is skipped while other streams continue. Dispatch
+  drops new frames for such a stream and counts them, and when a push fills
+  the output queue the worker clears that stream’s queued input and counts
+  those frames as drops. Releasing those leases keeps stalled consumers from
+  exhausting the four VI slots. If no stream can be served, the worker waits
+  on the condition variable and rechecks controls on every wake. This
   preserves per-stream frame order, never discards an encoded frame, and
   prevents one stalled consumer from stalling the other stream or control
   processing.
@@ -215,22 +220,25 @@ Host tests use the service's internal `FrameSource` and `EncodeBackend` traits.
 - a full input queue drops newest frames and increments the drop counter
   without stalling capture;
 - a full output queue skips that stream without losing encoded data while
-  the other stream keeps delivering frames and controls stay responsive;
+  the other stream keeps delivering frames and controls stay responsive; the
+  stalled stream drops input frames, clears queued input when the queue fills,
+  and releases its capture leases; a four-slot fake source stays live with
+  three streams when two consumers stall;
 - `request_intra` affects the next frame and `reconfigure` is synchronous and
   bounded, rejecting an invalid config without stopping the stream;
-- a geometry mismatch is rejected before startup, and an exhausted
-  `BufferFull` retry counts and drops only that picture so the stream
-  continues;
+- geometry and stride mismatches are rejected before startup, including
+  equal-byte layouts and oversized dimensions; an exhausted `BufferFull`
+  retry counts and drops only that picture so the stream continues;
 - normal stop, stop after a worker error, repeated stop, and `Drop` all join
   workers and stop capture;
 - fatal capture/backend errors and worker panics reach every stream as
   `WorkerFailed`, leave already-encoded frames drainable, and are returned by
-  `stop`.
+  `stop`; after `stop`, handles report `StreamClosed`.
 
 `vi` gets host tests for the frame physical address helper and configured
-channel lengths. The existing H.264/Hantro tests and the synthetic
-`venc_probe` path remain unchanged except for sharing the output-buffer size
-helper.
+channel geometry. The existing H.264/Hantro tests and the synthetic
+`venc_probe` path remain unchanged except for sharing the
+output-buffer-size helper.
 
 ## Hardware validation
 
@@ -240,22 +248,24 @@ Each cycle opens `Vi`, configures 1280x720 main and 640x360 sub, starts the
 service with both encoders, receives both streams, and writes
 `<output-prefix>-main.h264` and `<output-prefix>-sub.h264`. It prints frame
 metadata, intra flags, dropped counts, ION free/capacity, and worker scheduling
-per cycle. It fails on any drop or ION leak, drains both streams even past the
-requested frame count so one full queue cannot block the other, and keeps the
-synthetic mode unchanged.
+per cycle. It verifies `request_intra` before reconfiguring the GOP, reads
+final drop counters after stopping the workers, fails on any drop or ION leak,
+drains both streams even past the requested frame count so one full queue
+cannot block the other, and keeps the synthetic mode unchanged.
 
 Run with the user's camera daemon stopped. Verify both files decode with
 ffprobe/ffmpeg, frame counts and resolutions match, requested IDR/GOP/bitrate
 changes take effect, repeated open/encode/close cycles (including RSS/fd/map
-checks) do not leak or wedge, and `vendor-daemon` recovers afterwards.
+checks) do not leak or wedge, and `vendor-daemon` recovers afterward.
 
 ## Risks and mitigations
 
 - **Queue overflow can drop input frames.** Counted and exposed; hardware
   probe checks steady-state drops and decode continuity.
 - **A stream consumer can stop reading its output queue.** The encode worker
-  skips that stream and continues serving the other streams; the stalled
-  stream’s input queue drops and counts frames until its consumer resumes.
+  skips that stream and continues serving the other streams; dispatch drops
+  and counts input for it, and the worker clears queued input when the output
+  queue fills so no capture leases are retained behind the stalled consumer.
   Output frames already encoded for it remain in order.
 - **Input/config length mismatch can encode wrong bytes.** `start` checks every
   encoder spec against the configured `Vi` channel lengths before opening the
@@ -299,26 +309,26 @@ Implemented and validated on 2027-01-01, with Claude review follow-ups on
 
 ### Validation evidence
 
-Host: 184 `anyka-sdk` tests pass (25 service tests), Clippy `-D warnings`, fmt
+Host: 187 `anyka-sdk` tests pass (27 service tests), Clippy `-D warnings`, fmt
 check, rustdoc `-D warnings`, and the ARM release build of the library,
 `venc_probe`, and `vi_probe`.
 
-Final camera run after Claude review fixes (bench camera `192.168.2.198`,
+Final camera run after PR review fixes (bench camera `192.168.2.198`,
 `vendor-daemon` disabled via `/tmp/supctl` and restored afterward):
-`venc_probe --vi /data/sensor /tmp/venc_fix 3 75` exited 0 and a separate
+`venc_probe --vi /data/sensor /tmp/venc_review 3 75` exited 0 and a separate
 1-cycle 12-frame check also exited 0. Each cycle produced 75 main and 75 sub
-frames with 6/2 intra frames, 0 drops, and ION free=25,165,824 bytes (equal to
-capacity and baseline). `request_intra` was satisfied at main frame 19 each
-cycle; a valid reconfigure to 1,500,000 bps and GOP 12 was accepted; an invalid
-`fps_num=0` reconfigure was rejected without stopping the stream. Both workers
-reported `SCHED_RR` policy 2 with rt_priority 90. Both downloaded files decoded
-with ffmpeg (RC 0), 225 frames each, Constrained Baseline, 1280x720 and 640x360
-at 25 fps. Main keyframes were at relative frames 1, 19, 31, 43, 55, 67 per
-cycle (18 total) with 1.523 Mbps payload; sub keyframes were at 1 and 51 (6
-total) with 0.497 Mbps. fd=9, maps=28, and VmRSS=912 kB were steady after
-warmup. After restore, `vendor-daemon` and `onvif-rust` were running, frame
-sockets existed, and diagnostics reported `status=healthy`, no degraded
-services, frame age 37 ms.
+frames with 7/2 intra frames, 0 drops, and ION `free_bytes`=25,165,824 bytes
+(equal to capacity and baseline). `request_intra` was satisfied at main frame
+6 each cycle before any reconfigure; a valid reconfigure to 1,500,000 bps and
+GOP 12 was accepted afterward; an invalid `fps_num=0` reconfigure was rejected
+without stopping the stream. Both workers reported `SCHED_RR` policy 2 with
+rt_priority 90. Both downloaded files decoded with ffmpeg (RC 0), 225 frames
+each, Constrained Baseline, 1280x720 and 640x360 at 25 fps. Main keyframes
+were at relative frames 1, 6, 18, 30, 42, 54, 66 per cycle (21 total) with
+1.555 Mbps payload; sub keyframes were at 1 and 51 (6 total) with 0.498 Mbps.
+fd=9, maps=28, and VmRSS=912 kB were steady after warmup. After restore,
+`vendor-daemon` and `onvif-rust` were running, frame sockets existed, and
+diagnostics reported `status=healthy`, no degraded services, frame age 29 ms.
 
 ### Deviations and review follow-ups
 
@@ -348,6 +358,16 @@ services, frame age 37 ms.
   `output_buffer_bytes` is shared with the synthetic probe; notifications occur
   after unlocking; poison fallbacks are documented; and worker scheduler
   policy/priority is printed and verified on the camera.
+- The Copilot and CodeRabbit reviews found no Critical issues and five
+  overlapping findings, all fixed: geometry validation now checks the
+  normalized VI width/height and effective input stride through
+  `validate_video`, rejects equal-byte layouts such as 960x960 against
+  1280x720, and uses checked `input_bytes` arithmetic; a full-output stream
+  drops input in dispatch and clears queued input when its output queue fills,
+  releasing capture leases (with a four-slot three-stream test); `stop` clears
+  the fatal message so retained handles report `StreamClosed`; the probe reads
+  final drop counters after stopping and verifies the forced IDR before the
+  GOP reconfigure with backlog allowance.
 - The implementation plan `docs/plans/2027-01-01-anyka-sdk-venc-service.md`
   remains in place: repository rule 1 requires explicit written permission to
   delete a file. It is pending retirement.

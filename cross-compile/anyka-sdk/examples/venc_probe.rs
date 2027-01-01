@@ -263,8 +263,12 @@ fn camera_mode(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Err
         let mut sub_stats = StreamStats::default();
         let mut main_watch: Option<u32> = None;
         let mut sub_watch: Option<u32> = None;
-        let mut controls_done = false;
-        let control_at = (frames / 4).max(1);
+        let mut intra_requested = false;
+        let mut reconfigured = false;
+        // Stay well below the initial 50-frame GOP boundary so a normal IDR
+        // cannot satisfy the forced-intra check, and leave room for the
+        // output queue plus in-flight encode backlog.
+        let control_at = (frames / 8).clamp(1, 5);
         let timeout = Duration::from_secs(u64::from(frames).saturating_mul(2).max(10));
         let started = Instant::now();
         while main_stats.frames < frames || sub_stats.frames < frames {
@@ -293,17 +297,19 @@ fn camera_mode(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Err
                 frames,
                 &mut sub_watch,
             )?;
-            if !controls_done
+            if !intra_requested
                 && main_stats.frames >= control_at
-                && main_stats.frames + 4 <= frames
-                && sub_stats.frames < frames
+                && main_stats.frames + 6 <= frames
             {
                 main_stream.request_intra()?;
-                main_watch = Some(2);
+                main_watch = Some(5);
+                intra_requested = true;
                 println!(
                     "cycle {cycle}: main request_intra queued after frame {}",
                     main_stats.frames
                 );
+            }
+            if intra_requested && main_watch.is_none() && !reconfigured {
                 main_stream.reconfigure(valid_main_rc)?;
                 println!("cycle {cycle}: main reconfigure accepted (bitrate=1500000 gop=12)");
                 match main_stream.reconfigure(invalid_main_rc) {
@@ -314,25 +320,33 @@ fn camera_mode(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Err
                         println!("cycle {cycle}: main rejected reconfigure as expected: {error}")
                     }
                 }
-                controls_done = true;
+                reconfigured = true;
             }
             if !progressed {
                 thread::sleep(Duration::from_millis(1));
             }
         }
-        if !controls_done {
+        if !intra_requested {
+            return fail(format!("cycle {cycle}: intra request was not exercised"));
+        }
+        if main_watch.is_some() {
+            return fail(format!(
+                "cycle {cycle}: intra request was not satisfied before frame limit"
+            ));
+        }
+        if !reconfigured {
             return fail(format!("cycle {cycle}: controls were not exercised"));
         }
         main_file.flush()?;
         sub_file.flush()?;
         print_worker_scheduling(cycle);
-        let main_drops = main_stream.dropped_frames();
-        let sub_drops = sub_stream.dropped_frames();
         let main_bytes = main_stats.bytes;
         let sub_bytes = sub_stats.bytes;
         let main_intra = main_stats.intra;
         let sub_intra = sub_stats.intra;
         service.stop()?;
+        let main_drops = main_stream.dropped_frames();
+        let sub_drops = sub_stream.dropped_frames();
         drop(main_stream);
         drop(sub_stream);
         drop(service);
