@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -14,6 +14,7 @@ use thiserror::Error;
 use crate::h264::job::EncoderConfig;
 use crate::h264::rc::RcConfig;
 use crate::sys::ion::{IonBuffer, IonPool};
+use crate::sys::thread::spawn_worker;
 use crate::vi::{Vi, ViError, ViFrame};
 
 use super::hantro::{HantroDevice, HantroError, HantroInput, HantroSession};
@@ -480,16 +481,6 @@ struct WorkerThreads {
     encode: JoinHandle<Result<(), VencError>>,
 }
 
-fn spawn_worker<T: Send + 'static>(
-    role: &'static str,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<JoinHandle<T>, VencError> {
-    thread::Builder::new()
-        .name(format!("venc-{role}"))
-        .spawn(work)
-        .map_err(|source| VencError::Spawn { role, source })
-}
-
 struct ViSource {
     vi: Vi,
 }
@@ -636,18 +627,28 @@ impl VencService {
         let shared = Arc::new(ServiceShared::new(streams));
         source.start()?;
         let capture_shared = Arc::clone(&shared);
-        let capture = spawn_worker("capture", move || capture_worker(source, capture_shared))?;
+        let capture = spawn_worker("venc-capture", move || {
+            capture_worker(source, capture_shared)
+        })
+        .map_err(|source| VencError::Spawn {
+            role: "capture",
+            source,
+        })?;
         let encode_shared = Arc::clone(&shared);
-        let encode = match spawn_worker("encode", move || encode_worker(backend, encode_shared)) {
-            Ok(handle) => handle,
-            Err(error) => {
-                let _ = shared.begin_shutdown(None);
-                if let Ok(mut exit) = capture.join() {
-                    let _ = exit.source.stop();
+        let encode =
+            match spawn_worker("venc-encode", move || encode_worker(backend, encode_shared)) {
+                Ok(handle) => handle,
+                Err(source) => {
+                    let _ = shared.begin_shutdown(None);
+                    if let Ok(mut exit) = capture.join() {
+                        let _ = exit.source.stop();
+                    }
+                    return Err(VencError::Spawn {
+                        role: "encode",
+                        source,
+                    });
                 }
-                return Err(error);
-            }
-        };
+            };
         let handles = specs
             .iter()
             .enumerate()

@@ -667,9 +667,17 @@ fn test_stop_unblocks_pending_reconfigure_waiter() {
 }
 
 fn assert_send_sync<T: Send + Sync>() {}
+fn assert_send<T: Send>() {}
 
 #[test]
 fn test_stream_handles_and_service_are_thread_safe() {
     assert_send_sync::<VencStream>();
     assert_send_sync::<VencService>();
+}
+
+#[test]
+fn test_real_worker_payloads_are_send() {
+    assert_send::<ViSource>();
+    assert_send::<HantroBackend>();
+    assert_send::<SourceFrame>();
 }
