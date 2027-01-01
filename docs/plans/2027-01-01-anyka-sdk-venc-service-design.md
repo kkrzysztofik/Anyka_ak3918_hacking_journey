@@ -309,7 +309,7 @@ Implemented and validated on 2027-01-01, with Claude review follow-ups on
 
 ### Validation evidence
 
-Host: 187 `anyka-sdk` tests pass (27 service tests), Clippy `-D warnings`, fmt
+Host: 188 `anyka-sdk` tests pass (28 service tests), Clippy `-D warnings`, fmt
 check, rustdoc `-D warnings`, and the ARM release build of the library,
 `venc_probe`, and `vi_probe`.
 
@@ -364,7 +364,8 @@ diagnostics reported `status=healthy`, no degraded services, frame age 29 ms.
   `validate_video`, rejects equal-byte layouts such as 960x960 against
   1280x720, and uses checked `input_bytes` arithmetic; a full-output stream
   drops input in dispatch and clears queued input when its output queue fills,
-  releasing capture leases (with a four-slot three-stream test); `stop` clears
+  releasing capture leases (with four-slot three-stream tests including
+  staggered stalls at different times); `stop` clears
   the fatal message so retained handles report `StreamClosed`; the probe reads
   final drop counters after stopping and verifies the forced IDR before the
   GOP reconfigure with backlog allowance.

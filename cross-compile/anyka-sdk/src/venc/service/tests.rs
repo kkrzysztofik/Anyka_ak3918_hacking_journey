@@ -1343,3 +1343,108 @@ fn test_full_output_releases_leases_so_three_streams_continue_with_four_slots() 
     drop(source_tx);
     wait_until(|| live.load(Ordering::SeqCst) == 0);
 }
+#[test]
+fn test_streams_stalling_at_different_times_release_leases_and_keep_healthy_stream() {
+    let (source_tx, source_rx) = mpsc::channel();
+    let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
+    let source = FakeSource {
+        state: Arc::clone(&source_state),
+        frames: source_rx,
+    };
+    let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
+    let backend = FakeBackend::new(Arc::clone(&backend_state));
+    let (mut service, streams) = VencService::start_with_parts(
+        Box::new(source),
+        Box::new(backend),
+        vec![
+            spec(VideoChannel::Main, 16, 8),
+            spec(VideoChannel::Sub, 8, 8),
+            spec(VideoChannel::Main, 16, 8),
+        ],
+    )
+    .expect("start service");
+    let live = Arc::new(AtomicUsize::new(0));
+    let capacity = OUTPUT_QUEUE_CAPACITY as u64;
+    for sequence in 1..=capacity {
+        wait_until(|| live.load(Ordering::SeqCst) < 4);
+        source_tx
+            .send(tracked_frame(&live, sequence))
+            .expect("send frame while only first stream stalls");
+        for healthy in [1, 2] {
+            let frame = streams[healthy]
+                .recv_timeout(Duration::from_secs(1))
+                .expect("healthy stream frame");
+            assert_eq!(frame.sequence(), sequence);
+        }
+        wait_until(|| {
+            let state = streams[0].shared.state.lock().expect("service state");
+            state.streams[0].output.len() == sequence as usize
+        });
+    }
+    for sequence in (capacity + 1)..=(capacity * 2) {
+        wait_until(|| live.load(Ordering::SeqCst) < 4);
+        source_tx
+            .send(tracked_frame(&live, sequence))
+            .expect("send frame while second stream stalls");
+        let frame = streams[2]
+            .recv_timeout(Duration::from_secs(1))
+            .expect("third stream continues while second fills");
+        assert_eq!(frame.sequence(), sequence);
+        wait_until(|| {
+            let state = streams[0].shared.state.lock().expect("service state");
+            state.streams[1].output.len() == (sequence - capacity) as usize
+        });
+    }
+    for sequence in (capacity * 2 + 1)..=(capacity * 2 + 4) {
+        wait_until(|| live.load(Ordering::SeqCst) < 4);
+        source_tx
+            .send(tracked_frame(&live, sequence))
+            .expect("send frame with both streams stalled");
+        let frame = streams[2]
+            .recv_timeout(Duration::from_secs(1))
+            .expect("third stream continues with both consumers stalled");
+        assert_eq!(frame.sequence(), sequence);
+    }
+    wait_until(|| {
+        let state = streams[0].shared.state.lock().expect("service state");
+        state.streams[0].dropped_frames == capacity * 2
+            && state.streams[1].dropped_frames == capacity
+    });
+    {
+        let state = streams[0].shared.state.lock().expect("service state");
+        for stalled in [0, 1] {
+            assert_eq!(state.streams[stalled].output.len(), OUTPUT_QUEUE_CAPACITY);
+            assert!(state.streams[stalled].input.is_empty());
+        }
+    }
+    {
+        let backend = backend_state.lock().expect("backend state");
+        assert_eq!(
+            backend
+                .encodes
+                .iter()
+                .filter(|(session, _, _)| *session == 0)
+                .count(),
+            OUTPUT_QUEUE_CAPACITY
+        );
+        assert_eq!(
+            backend
+                .encodes
+                .iter()
+                .filter(|(session, _, _)| *session == 1)
+                .count(),
+            OUTPUT_QUEUE_CAPACITY * 2
+        );
+        assert_eq!(
+            backend
+                .encodes
+                .iter()
+                .filter(|(session, _, _)| *session == 2)
+                .count(),
+            OUTPUT_QUEUE_CAPACITY * 3
+        );
+    }
+    service.stop().expect("stop service");
+    drop(source_tx);
+    wait_until(|| live.load(Ordering::SeqCst) == 0);
+}
