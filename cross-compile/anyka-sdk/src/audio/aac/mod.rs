@@ -10,6 +10,13 @@ use thiserror::Error;
 
 const FRAME_SAMPLES: u32 = 1024;
 const MAX_FRAME_BYTES: usize = 4096;
+/// Samples by which decoded output lags the input: one 1024-sample MDCT
+/// overlap plus the 576-sample block-switching look-ahead.
+const ENCODER_DELAY_SAMPLES: usize = 1600;
+const MIN_CHANNEL_BITRATE: u32 = 4_000;
+const MAX_CHANNEL_BITRATE: u32 = 160_000;
+/// AAC caps a 1024-sample frame at 6144 bits per channel.
+const MAX_BITS_PER_SAMPLE: u32 = 6;
 const VO_ERR_OUTPUT_BUFFER_SMALL: u32 = 0x8000_0006;
 
 unsafe extern "C" {
@@ -81,6 +88,9 @@ impl AacConfig {
         Ok(config)
     }
 
+    /// Reject anything vo-aacenc would not encode as requested. In particular
+    /// it silently replaces an out-of-range bitrate with its own, often far
+    /// lower, choice instead of failing.
     pub fn validate(&self) -> Result<(), AacError> {
         if default_bitrate(self.sample_rate).is_none() {
             return Err(AacError::UnsupportedSampleRate(self.sample_rate));
@@ -88,7 +98,11 @@ impl AacConfig {
         if !(1..=2).contains(&self.channels) {
             return Err(AacError::UnsupportedChannels(self.channels));
         }
-        if self.bitrate_bps == 0 {
+        let per_channel = self.bitrate_bps / u32::from(self.channels);
+        let max_total = self.sample_rate * MAX_BITS_PER_SAMPLE * u32::from(self.channels);
+        if !(MIN_CHANNEL_BITRATE..=MAX_CHANNEL_BITRATE).contains(&per_channel)
+            || self.bitrate_bps > max_total
+        {
             return Err(AacError::InvalidBitrate(self.bitrate_bps));
         }
         Ok(())
@@ -195,23 +209,24 @@ impl AacEncoder {
         Ok(frames)
     }
 
-    /// Encode buffered trailing samples as a zero-padded final frame. Subsequent
-    /// calls return empty.
+    /// Encode buffered trailing samples, then enough silence to push the last
+    /// real sample through the encoder delay. Subsequent calls return empty.
     pub fn finish(&mut self) -> Result<Vec<AacFrame>, AacError> {
         if self.finished {
             return Ok(Vec::new());
         }
         self.finished = true;
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.frame_index == 0 {
             return Ok(Vec::new());
         }
-        let frame_len = FRAME_SAMPLES as usize * usize::from(self.config.channels);
-        self.pending.resize(frame_len, 0);
-        let mut frame_pcm = std::mem::take(&mut self.pending);
-        let encoded = self.encode_pcm(&frame_pcm);
-        frame_pcm.clear();
-        self.pending = frame_pcm;
-        Ok(vec![encoded?])
+        let channels = usize::from(self.config.channels);
+        let frame_len = FRAME_SAMPLES as usize * channels;
+        let mut tail = std::mem::take(&mut self.pending);
+        let samples = tail.len() / channels + ENCODER_DELAY_SAMPLES;
+        tail.resize(samples.div_ceil(FRAME_SAMPLES as usize) * frame_len, 0);
+        tail.chunks_exact(frame_len)
+            .map(|pcm| self.encode_pcm(pcm))
+            .collect()
     }
 
     fn encode_pcm(&mut self, pcm: &[i16]) -> Result<AacFrame, AacError> {

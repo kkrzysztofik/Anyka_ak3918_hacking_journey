@@ -23,6 +23,10 @@ const RC_EVID_CAP_Q8: i32 = 12 * RC_Q8;
 const RC_DOWN_MAX: i32 = 1;
 const RC_HOLD_FRAMES: u32 = 2;
 const RC_CREDIT_FRAMES: u32 = 2;
+/// QP added after each output-buffer overflow; not part of the reference.
+const RC_OVERFLOW_STEP_Q8: i32 = 4 * RC_Q8;
+/// How fast that penalty decays per completed frame, indexed like `have`.
+const RC_OVERFLOW_DECAY_Q8: [i32; 2] = [RC_Q8 / 4, RC_Q8];
 
 pub const CHECKPOINTS: usize = 10;
 pub const ERRORS: usize = 6;
@@ -165,6 +169,7 @@ pub struct Rc {
     quiet: bool,
     bits_per_cw_q8: u32,
     mad_threshold: u32,
+    overflow_q8: [i32; 2],
 }
 
 impl Rc {
@@ -195,6 +200,7 @@ impl Rc {
             quiet: false,
             bits_per_cw_q8: 0,
             mad_threshold: 0,
+            overflow_q8: [0; 2],
         };
         rc.reset(cfg)?;
         Ok(rc)
@@ -219,6 +225,7 @@ impl Rc {
         self.hold = 0;
         self.intra_hold = 0;
         self.quiet = false;
+        self.overflow_q8 = [0; 2];
         Ok(())
     }
 
@@ -298,7 +305,7 @@ impl Rc {
         }
 
         qp_q8 = clamp_i32(
-            qp_q8,
+            qp_q8 + self.overflow_q8[idx],
             (self.cfg.qp_min as i32) * RC_Q8,
             (self.cfg.qp_max as i32) * RC_Q8,
         );
@@ -312,11 +319,20 @@ impl Rc {
         }
     }
 
+    /// Record that a frame overran its output buffer. Nothing is learned from
+    /// such a frame, so without this the retry would pick the same QP and
+    /// overflow again. The penalty decays as frames of that type complete.
+    pub fn overflow(&mut self, intra: bool) {
+        let penalty = &mut self.overflow_q8[usize::from(intra)];
+        *penalty = (*penalty + RC_OVERFLOW_STEP_Q8).min(RC_QP_MAX as i32 * RC_Q8);
+    }
+
     pub fn after(&mut self, intra: bool, result: &RcResult) {
         let idx = if intra { 1 } else { 0 };
         if result.mb_count == 0 {
             return;
         }
+        self.overflow_q8[idx] = (self.overflow_q8[idx] - RC_OVERFLOW_DECAY_Q8[idx]).max(0);
         self.prev_bits[idx] = result.bits;
         self.prev_qp_q8[idx] = ((u64::from(result.qp_sum_div2) * 2 * RC_Q8 as u64)
             / u64::from(result.mb_count)) as i32;

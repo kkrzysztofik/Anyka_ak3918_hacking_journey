@@ -32,11 +32,14 @@ pub enum H264Profile {
 pub struct EncoderConfig {
     pub width: u32,
     pub height: u32,
-    /// Capture row stride in pixels; 0 means the picture width.
+    /// Capture row stride in pixels, at least the picture width; 0 means the
+    /// picture width.
     pub input_row_length: u32,
     pub rotation: Rotation,
     /// PPS pic_init_qp_minus26 is derived from this constant QP.
     pub pps_qp: u32,
+    /// H.264 level times ten; 0 picks the lowest level from 3.0 up that fits
+    /// the picture size, frame rate and bitrate.
     pub level_idc: u32,
     pub profile: H264Profile,
     /// Emit VUI timing from the rate-control frame rate.
@@ -51,7 +54,7 @@ impl Default for EncoderConfig {
             input_row_length: 0,
             rotation: Rotation::None,
             pps_qp: 26,
-            level_idc: 30,
+            level_idc: 0,
             profile: H264Profile::ConstrainedBaseline,
             vui_frame_rate: false,
         }
@@ -336,6 +339,14 @@ impl H264Encoder {
         })
     }
 
+    /// Drop a frame that overran its output buffer. Like [`Self::abort_frame`],
+    /// but also raises the QP so the retry can fit.
+    pub fn overflow_frame(&mut self) -> Result<(), EncoderError> {
+        let pending = self.pending.ok_or(EncoderError::NoPendingFrame)?;
+        self.rc.overflow(pending.intra);
+        self.abort_frame()
+    }
+
     pub fn abort_frame(&mut self) -> Result<(), EncoderError> {
         self.pending.take().ok_or(EncoderError::NoPendingFrame)?;
         self.gop.restart();
@@ -345,7 +356,10 @@ impl H264Encoder {
     fn build_header(&self, out: &mut [u8; HEADER_MAX]) -> Result<usize, EncoderError> {
         let (width, height) = coded_size(&self.video);
         let mut sps = Sps {
-            level_idc: self.video.level_idc,
+            level_idc: match self.video.level_idc {
+                0 => level_for(width, height, &self.rc_cfg),
+                level => level,
+            },
             constraint_set1: self.video.profile != H264Profile::Baseline,
             ..Sps::default()
         };
@@ -385,13 +399,44 @@ fn validate_video(video: &EncoderConfig) -> Result<(), EncoderError> {
     } else {
         video.width
     };
-    if row & 1 != 0 {
+    if row & 1 != 0 || row < video.width || row > registers::MAX_ROW_LENGTH {
         return Err(EncoderError::InvalidConfig);
     }
     if video.pps_qp > 51 {
         return Err(EncoderError::InvalidConfig);
     }
     Ok(())
+}
+
+/// Lowest level whose Table A-1 limits cover the stream, starting at the
+/// reference driver's 3.0.
+fn level_for(width: u32, height: u32, rc: &RcConfig) -> u32 {
+    // (level_idc, macroblocks per second, macroblocks per frame, bits per second)
+    const LEVELS: [(u32, u64, u64, u32); 7] = [
+        (30, 40_500, 1_620, 10_000_000),
+        (31, 108_000, 3_600, 14_000_000),
+        (32, 216_000, 5_120, 20_000_000),
+        (40, 245_760, 8_192, 20_000_000),
+        (42, 522_240, 8_704, 50_000_000),
+        (50, 589_824, 22_080, 135_000_000),
+        (51, 983_040, 36_864, 240_000_000),
+    ];
+    let (cols, rows) = (
+        u64::from(width.div_ceil(16)),
+        u64::from(height.div_ceil(16)),
+    );
+    let frame = cols * rows;
+    let rate = (frame * u64::from(rc.fps_num)).div_ceil(u64::from(rc.fps_den));
+    let longest = cols.max(rows);
+    LEVELS
+        .iter()
+        .find(|&&(_, max_rate, max_frame, max_bits)| {
+            rate <= max_rate
+                && frame <= max_frame
+                && longest * longest <= 8 * max_frame
+                && rc.bitrate <= max_bits
+        })
+        .map_or(52, |level| level.0)
 }
 
 fn normalize_rc(video: &EncoderConfig, mut rc_cfg: RcConfig) -> RcConfig {

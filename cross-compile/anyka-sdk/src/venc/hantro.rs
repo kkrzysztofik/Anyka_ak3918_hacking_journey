@@ -113,8 +113,17 @@ impl HantroDevice {
             .write_frame(|offset, value| self.regs.write_u32(offset as usize, value));
         let result = match self.wait_frame(timeout) {
             Ok(result) => result,
+            Err(HantroError::Status(H8290Status::BufferFull)) => {
+                session.encoder.overflow_frame()?;
+                return Err(HantroError::Status(H8290Status::BufferFull));
+            }
             Err(error) => {
-                let _ = session.encoder.abort_frame();
+                session.encoder.abort_frame()?;
+                // The core may be wedged or still own the bus. Reset it before
+                // the caller gets its buffers back. If that fails, `powered`
+                // stays false and the next frame tries again.
+                self.power_off();
+                let _ = self.power_on();
                 return Err(error);
             }
         };
@@ -127,13 +136,13 @@ impl HantroDevice {
         }
         self.uio
             .sysreg_write(SYSCTRL_CLOCK_GATE, VIDEO_CLOCK_BIT, VIDEO_CLOCK_BIT)?;
-        self.powered = true;
         self.uio
             .sysreg_write(SYSCTRL_SOFT_RESET, VIDEO_CLOCK_BIT, VIDEO_CLOCK_BIT)?;
         self.uio
             .sysreg_write(SYSCTRL_CLOCK_GATE, 0, VIDEO_CLOCK_BIT)?;
         self.uio
             .sysreg_write(SYSCTRL_SOFT_RESET, 0, VIDEO_CLOCK_BIT)?;
+        self.powered = true;
         Ok(())
     }
 

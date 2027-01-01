@@ -21,7 +21,8 @@ SPDX-License-Identifier: Apache-2.0
 
 The sources are in `third_party/vo-aacenc/` together with the upstream
 `COPYING`, `NOTICE`, and `aacenc/patent_disclaimer.txt`. Only the portable
-fixed-point C sources are compiled; the optional ARMv5E assembly is not
+fixed-point C sources are compiled, with one local change: a divide-by-zero
+guard in `adjustPeMinMax` (`aacenc/src/adj_thr.c`); the optional ARMv5E assembly is not
 vendored. The upstream patent disclaimer notes that AAC implementations may
 require patent licenses from the relevant patent holders; this notice grants
 no patent rights.

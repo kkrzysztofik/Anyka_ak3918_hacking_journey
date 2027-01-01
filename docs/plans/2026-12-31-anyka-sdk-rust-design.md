@@ -173,8 +173,8 @@ vo-aacenc memory operator and exposes single-frame encoding. It takes
 interleaved 16-bit PCM, applies the vendor default bitrate table, and emits raw
 AAC access units or 7-byte-header ADTS frames. Encoding is synchronous: each
 complete 1024-sample block emits one frame, partial blocks carry across
-`push_pcm` calls, and `finish` zero-pads a trailing partial block into one
-final frame. Host tests cover cadence, carry, padding, raw/ADTS parity, all nine
+`push_pcm` calls, and `finish` zero-pads the trailing samples and adds enough
+silence to flush the 1600-sample encoder delay (one to three frames). Host tests cover cadence, carry, padding, raw/ADTS parity, all nine
 sample rates, and decoding at 8 kHz mono and 48 kHz stereo. On the camera,
 encoder time was 248 ms for 8 s of 8 kHz mono, 200 ms for 4 s of 16 kHz mono,
 and 280 ms for 1 s of 48 kHz stereo; all outputs decode as AAC-LC. A

@@ -18,6 +18,9 @@ pub const FIRST_WRITTEN_REG: usize = 1;
 pub const LAST_WRITTEN_REG: usize = 0x3e;
 pub const ENABLE_REG: usize = 14;
 
+/// Largest stride the 14-bit input row-length field holds.
+pub const MAX_ROW_LENGTH: u32 = H8290_INPUT_LUMINANCE_ROW_LENGTH.extract(u32::MAX);
+
 const MODE_H264: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]

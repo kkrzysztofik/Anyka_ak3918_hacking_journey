@@ -3,7 +3,9 @@
 //!
 //! Mirrors the vendor `libakuio` pool: one ION carveout allocation of the
 //! reserved region (physical base `0x80000000`), split into 32-byte aligned
-//! suballocations. Buffer owners keep the ION mapping alive through an `Arc`.
+//! suballocations. Unlike the vendor library, a failed allocation is not
+//! retried at a smaller size: see [`IonPool::new`]. Buffer owners keep the ION
+//! mapping alive through an `Arc`.
 
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
@@ -20,8 +22,10 @@ const ION_PHYS_BASE: u32 = 0x8000_0000;
 const PMEM_ALIGN: usize = 4096;
 const SUBALLOC_ALIGN: usize = 32;
 const MIN_ALLOC: usize = 4 * 1024 * 1024;
-const RETRY_STEP: usize = 1024 * 1024;
-const ION_HEAP_FLAGS: u32 = 3; // ION_HEAP_TYPE_SYSTEM_CONTIG | CARVEOUT
+/// `ION_FLAG_CACHED | ION_FLAG_CACHED_NEEDS_SYNC`, the value the vendor library
+/// passes. It means to name heap types there, but the field holds buffer flags.
+/// The vendor never issues `ION_IOC_SYNC` on these mappings either.
+const ION_ALLOC_FLAGS: u32 = 3;
 
 const IOC_WRITE: u32 = 1;
 const IOC_READ: u32 = 2;
@@ -75,8 +79,8 @@ pub enum IonError {
     Io(#[from] io::Error),
     #[error("invalid reserved memory size in {path}")]
     InvalidReservedSize { path: &'static str },
-    #[error("ION allocation of {requested} bytes failed")]
-    AllocationFailed { requested: usize },
+    #[error("ION allocation of {requested} bytes failed: {source}")]
+    AllocationFailed { requested: usize, source: io::Error },
     #[error("ION allocation returned zero length")]
     ZeroLength,
     #[error("ION pool lock is poisoned")]
@@ -184,6 +188,13 @@ pub struct IonPool {
 }
 
 impl IonPool {
+    /// Claim the reserved region, or `AKUIO_PMEM_CAP_MB` of it when set.
+    ///
+    /// ION does not report the physical address, so it is known only because
+    /// the allocation starts at the base of the region. If the request fails,
+    /// another process holds part of the region and a smaller block could land
+    /// anywhere in it; DMA would then overwrite that process's buffers. With a
+    /// cap set, the caller must ensure this is the region's first user.
     pub fn new() -> Result<Self, IonError> {
         let reserved_text = fs::read_to_string(RESERVED_SIZE_PATH)?;
         let reserved = parse_reserved(&reserved_text).ok_or(IonError::InvalidReservedSize {
@@ -208,38 +219,14 @@ impl IonPool {
 
         let ion_file = OpenOptions::new().read(true).open(ION_DEVICE)?;
         let mut allocation = IonAllocationData {
-            len: 0,
+            len: requested,
             align: PMEM_ALIGN,
             heap_id_mask: 0xFF,
-            flags: ION_HEAP_FLAGS,
+            flags: ION_ALLOC_FLAGS,
             handle: ptr::null_mut(),
         };
-        let mut try_len = requested;
-        let min_try = if try_len < MIN_ALLOC {
-            PMEM_ALIGN
-        } else {
-            MIN_ALLOC
-        };
-        let mut allocated = false;
-        while try_len >= min_try {
-            allocation.len = try_len;
-            allocation.handle = ptr::null_mut();
-            if ion_ioctl(ion_file.as_raw_fd(), ION_IOC_ALLOC, &mut allocation).is_ok() {
-                allocated = true;
-                break;
-            }
-            if try_len <= min_try {
-                break;
-            }
-            if try_len > min_try.saturating_add(RETRY_STEP) {
-                try_len -= RETRY_STEP;
-            } else {
-                try_len = min_try;
-            }
-        }
-        if !allocated {
-            return Err(IonError::AllocationFailed { requested });
-        }
+        ion_ioctl(ion_file.as_raw_fd(), ION_IOC_ALLOC, &mut allocation)
+            .map_err(|source| IonError::AllocationFailed { requested, source })?;
         let len = allocation.len;
         let handle = allocation.handle;
         if len == 0 || handle.is_null() {

@@ -198,9 +198,9 @@ Hantro status register. The Rust backend therefore polls swreg1 bit 0 and
 clears it by writing the status word with bit 0 dropped, without depending on
 the UIO IRQ path.
 
-The remaining work is validation and integration: run `venc_probe` on the bench
-camera and decode its output, verify core ID/GOP/rate-control behavior against
-the vendor library, feed Anyka VI frames instead of synthetic YUV, validate
+The remaining work is validation and integration: verify GOP and rate-control
+behavior against the vendor library, measure per-frame encode time (`venc_probe`
+prints it; the status poll sleeps between reads, so timer granularity counts), feed Anyka VI frames instead of synthetic YUV, validate
 main/sub concurrency, and replace the daemon's `libakstreamenc` calls. The
 `libakstreamenc` FFI wrapper remains the fallback until those checks pass.
 
@@ -297,8 +297,8 @@ unchanged: interleaved 16-bit PCM, the nine vendor sample rates, mono/stereo,
 vendor default bitrates, raw AAC access units or 7-byte ADTS frames, and frame
 timestamps in 1024-sample units. Encoding is synchronous: each complete
 1024-sample block emits one frame immediately, partial blocks carry across
-`push_pcm` calls, and `finish` zero-pads a trailing partial block into one
-final frame. The earlier two-frame streaming lookahead is gone.
+`push_pcm` calls, and `finish` zero-pads the trailing samples and adds enough
+silence to flush the 1600-sample encoder delay (one to three frames). The earlier two-frame streaming lookahead is gone.
 
 The previous pure-Rust `rusty_aac` 2.3.1 prototype (Apache-2.0, scalar) passed
 host decode tests but was too slow on the ARMv5TE CPU: 7.86 s wall for 8 s of
@@ -321,8 +321,9 @@ The full probe process still took 1.11 s, 1.06 s and 0.92 s wall; most of the
 remaining time is tone generation. All three files decode as AAC-LC with
 `ffprobe`/`ffmpeg`. Host tests decode the 8 kHz mono and 48 kHz stereo output
 and cover all nine sample rates, synchronous cadence, partial-block carry,
-zero-padded finish, and raw/ADTS parity. The portable C build with the project
-cross toolchain needs only libc.
+flushing finish, and raw/ADTS parity. The portable C build with the project
+cross toolchain needs only libc. These runs predate the `finish` flush, which
+adds up to two frames per clip.
 
 Quality against the vendor encoder at low mono bitrates has not yet been
 compared. Keep `libakaudiocodec` FFI as the runtime fallback in the daemon until

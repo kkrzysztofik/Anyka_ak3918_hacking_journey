@@ -7,7 +7,7 @@ use std::env;
 use std::error::Error;
 use std::fs::File;
 use std::io::Write;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyka_sdk::h264::job::EncoderConfig;
 use anyka_sdk::h264::rc::RcConfig;
@@ -60,15 +60,22 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             bytes[luma..].fill(128);
         }
+        let started = Instant::now();
         let done = device.encode(
             &mut session,
             &input,
             &mut output,
             Duration::from_millis(500),
         )?;
+        let elapsed = started.elapsed();
         file.write_all(&output.bytes()[..done.bytes])?;
         total += done.bytes;
-        eprintln!("frame {frame}: {} bytes, intra={}", done.bytes, done.intra);
+        eprintln!(
+            "frame {frame}: {} bytes, intra={}, {} us",
+            done.bytes,
+            done.intra,
+            elapsed.as_micros()
+        );
     }
     file.flush()?;
     eprintln!("wrote {total} bytes to {output_path}");

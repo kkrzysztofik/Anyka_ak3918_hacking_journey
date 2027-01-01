@@ -3,7 +3,7 @@ use crate::h264::rc::{RcConfig, RcResult};
 use crate::h264::registers::*;
 
 const BASE_1280X720: &[u8] = &[
-    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xe0, 0x1e, 0x8d, 0x68, 0x05, 0x00, 0x5b, 0xa0, 0x1e, 0x28,
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xe0, 0x1f, 0x8d, 0x68, 0x05, 0x00, 0x5b, 0xa0, 0x1e, 0x28,
     0x45, 0x40, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x3c, 0x80,
 ];
 
@@ -96,7 +96,15 @@ fn test_h264_encoder_rejects_bad_config_and_buffers() {
             ..EncoderConfig::default()
         },
         EncoderConfig {
-            input_row_length: 641,
+            input_row_length: 1281,
+            ..EncoderConfig::default()
+        },
+        EncoderConfig {
+            input_row_length: 640,
+            ..EncoderConfig::default()
+        },
+        EncoderConfig {
+            input_row_length: 16_384,
             ..EncoderConfig::default()
         },
         EncoderConfig {
@@ -408,6 +416,70 @@ fn test_h264_encoder_abort_and_forced_intra() {
     let next = encoded_job(&mut enc);
     assert!(!next.intra);
     assert!(next.header().is_empty());
+}
+
+#[test]
+fn test_h264_encoder_overflow_raises_qp_until_frames_fit() {
+    let mut enc = default_encoder();
+    let mut qps = Vec::new();
+    for _ in 0..6 {
+        let job = encoded_job(&mut enc);
+        assert!(job.intra);
+        qps.push(job.registers.get(H8290_INITIAL_QP));
+        enc.overflow_frame().expect("overflow");
+    }
+    assert_eq!(qps, [34, 38, 42, 46, 50, 51]);
+    assert!(matches!(
+        enc.overflow_frame(),
+        Err(EncoderError::NoPendingFrame)
+    ));
+
+    // A plain abort says nothing about size, so it leaves the QP alone.
+    let mut enc = default_encoder();
+    encoded_job(&mut enc);
+    enc.abort_frame().expect("abort");
+    assert_eq!(encoded_job(&mut enc).registers.get(H8290_INITIAL_QP), 34);
+}
+
+#[test]
+fn test_h264_encoder_overflow_penalty_decays() {
+    let rc = RcConfig {
+        gop_len: 1,
+        frame_rc: false,
+        ..cbr_rc_config()
+    };
+    let mut enc = H264Encoder::new(EncoderConfig::default(), rc).expect("encoder");
+    encoded_job(&mut enc);
+    enc.overflow_frame().expect("overflow");
+    let mut qps = Vec::new();
+    for _ in 0..6 {
+        qps.push(encoded_job(&mut enc).registers.get(H8290_INITIAL_QP));
+        enc.finish_frame(&result(300_000, 57_600, 3_600, 18_000, 100))
+            .expect("finish");
+    }
+    assert_eq!(qps, [34, 33, 32, 31, 30, 30]);
+}
+
+#[test]
+fn test_h264_encoder_level_covers_stream() {
+    let rc = |fps_num, bitrate| RcConfig {
+        fps_num,
+        bitrate,
+        ..cbr_rc_config()
+    };
+    assert_eq!(level_for(640, 360, &rc(25, 512_000)), 30);
+    assert_eq!(level_for(1280, 720, &rc(30, 2_000_000)), 31);
+    assert_eq!(level_for(1280, 720, &rc(31, 2_000_000)), 32);
+    assert_eq!(level_for(1280, 720, &rc(25, 15_000_000)), 32);
+    assert_eq!(level_for(1280, 1024, &rc(25, 2_000_000)), 32);
+    assert_eq!(level_for(1280, 720, &rc(1_000, 2_000_000)), 52);
+
+    let video = EncoderConfig {
+        level_idc: 40,
+        ..EncoderConfig::default()
+    };
+    let mut enc = H264Encoder::new(video, cbr_rc_config()).expect("encoder");
+    assert_eq!(encoded_job(&mut enc).header()[7], 40);
 }
 
 #[test]

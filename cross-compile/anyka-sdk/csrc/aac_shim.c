@@ -21,12 +21,26 @@ typedef struct AnykaAacEncoder {
 } AnykaAacEncoder;
 
 /*
+ * cmnMemAlloc reports success when malloc fails, and the library then clears
+ * the null buffer. Report the failure so that initialization fails cleanly.
+ */
+static VO_U32 checked_alloc(VO_S32 id, VO_MEM_INFO *info)
+{
+    VO_U32 error = cmnMemAlloc(id, info);
+
+    if (error == VO_ERR_NONE && info->VBuffer == NULL) {
+        return VO_ERR_OUTOF_MEMORY;
+    }
+    return error;
+}
+
+/*
  * vo-aacenc stores this pointer for the encoder's whole lifetime. The upstream
  * aac-enc example puts the table on the stack; a static table keeps it valid
  * after this shim returns.
  */
 static VO_MEM_OPERATOR g_mem_operator = {
-    cmnMemAlloc,
+    checked_alloc,
     cmnMemFree,
     cmnMemSet,
     cmnMemCopy,

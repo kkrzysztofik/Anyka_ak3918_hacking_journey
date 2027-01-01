@@ -919,6 +919,13 @@ static void adjustPeMinMax(const Word16 currPe,
     partLo = max(0, (currPe - *peMin));
     partHi = max(0, (*peMax - currPe));
 
+    /* anyka-sdk local change: steady loud input can converge to
+     * peMin == currPe == peMax, which divided by zero below. */
+    if (partLo + partHi == 0) {
+      partLo = 1;
+      partHi = 1;
+    }
+
     *peMax = currPe + ((partHi * minDiff) / (partLo + partHi));
     *peMin = currPe - ((partLo * minDiff) / (partLo + partHi));
     *peMin = max(0, *peMin);

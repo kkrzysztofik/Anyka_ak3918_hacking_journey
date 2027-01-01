@@ -185,7 +185,7 @@ needs `libmpi_osd` or the `libplat_ipcsrv` registration.
   `vo-aacenc` (Apache-2.0, portable C compiled through `build.rs`): 16-bit
   interleaved PCM, raw AAC access units or 7-byte ADTS frames, vendor default
   bitrates, synchronous 1024-sample frames with partial-block carry and
-  zero-padded finish. On the 2027-01-01 camera run, encoder time was 248 ms for
+  a finish that flushes the encoder delay. On the 2027-01-01 camera run, encoder time was 248 ms for
   8 s of 8 kHz mono, 200 ms for 4 s of 16 kHz mono and 280 ms for 1 s of
   48 kHz stereo; all outputs decode as AAC-LC. Keep `libakaudiocodec` FFI as
   the fallback until low-bitrate quality is compared with the vendor stream.
