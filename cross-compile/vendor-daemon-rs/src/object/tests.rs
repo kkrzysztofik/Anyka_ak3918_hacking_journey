@@ -162,13 +162,35 @@ fn test_unregister_stale_or_mismatched_is_ignored() {
 #[test]
 fn test_generation_wraps_within_u16_and_token_uses_low_6_bits() {
     // The stored generation is u16; the token only carries its low 6 bits,
-    // exactly like C. Bump past 64 through reuse and confirm the token field
-    // stays within the 6-bit mask.
+    // exactly like C. Reuse the slot through generation 64: the token field
+    // must wrap to zero without spilling into the epoch field.
     let mut t = table();
-    let token = t.register(ObjectKind::Vi, 0).unwrap();
-    let gen0 = (token as u32 >> VD_TOK_GEN_SHIFT) & VD_TOK_GEN_MASK;
-    t.unregister(token, ObjectKind::Vi);
-    let token = t.register(ObjectKind::Vi, 0).unwrap();
-    let gen1 = (token as u32 >> VD_TOK_GEN_SHIFT) & VD_TOK_GEN_MASK;
-    assert_eq!(gen1, (gen0 + 1) & VD_TOK_GEN_MASK);
+    let mut token = 0;
+    for value in 0..64 {
+        token = t.register(ObjectKind::Vi, value).unwrap();
+        assert_eq!(
+            (token as u32 >> VD_TOK_EPOCH_SHIFT) & VD_TOK_EPOCH_MASK,
+            0x1234
+        );
+        if value + 1 < 64 {
+            assert_eq!(t.unregister(token, ObjectKind::Vi), Some(value));
+        }
+    }
+    assert_eq!((token as u32 >> VD_TOK_GEN_SHIFT) & VD_TOK_GEN_MASK, 0);
+    assert_eq!(
+        (token as u32 >> VD_TOK_EPOCH_SHIFT) & VD_TOK_EPOCH_MASK,
+        0x1234
+    );
+    assert_eq!(*t.resolve(token, ObjectKind::Vi).unwrap(), 63);
+
+    // A stored u16::MAX generation wraps to zero on the next allocation.
+    let mut wrapped = table();
+    wrapped.slots[0].slot_gen = u16::MAX;
+    let token = wrapped.register(ObjectKind::Vi, 5).unwrap();
+    assert_eq!((token as u32 >> VD_TOK_GEN_SHIFT) & VD_TOK_GEN_MASK, 0);
+    assert_eq!(
+        (token as u32 >> VD_TOK_EPOCH_SHIFT) & VD_TOK_EPOCH_MASK,
+        0x1234
+    );
+    assert_eq!(*wrapped.resolve(token, ObjectKind::Vi).unwrap(), 5);
 }
