@@ -86,3 +86,14 @@ fn test_osd_is_send() {
     fn assert_send<T: Send>() {}
     assert_send::<Osd>();
 }
+
+#[test]
+fn test_osd_owner_is_exclusive() {
+    let owner = super::OsdOwner::claim().expect("first OSD owner");
+    assert!(matches!(
+        super::OsdOwner::claim(),
+        Err(OsdError::AlreadyOpen)
+    ));
+    drop(owner);
+    assert!(super::OsdOwner::claim().is_ok());
+}

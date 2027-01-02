@@ -90,9 +90,10 @@ fn test_canvas_draw_str_clips_right_edge_without_wrap() {
     let mut blocked = [0u8; 16 * 16 / 2];
     {
         let mut canvas = Canvas::new(&mut blocked, 16, 16).expect("canvas is valid");
-        canvas
-            .draw_str(&font, 16, &test_style(), 12, 0, &[0x41, 0x41, 0x41])
-            .expect("draw succeeds");
+        assert!(matches!(
+            canvas.draw_str(&font, 16, &test_style(), 12, 0, &[0x41, 0x41, 0x41]),
+            Err(OsdError::OutOfBounds)
+        ));
     }
     assert!(blocked.iter().all(|byte| *byte == 0));
 
@@ -214,6 +215,91 @@ fn test_canvas_new_rejects_bad_geometry() {
         Err(OsdError::InvalidRect)
     ));
     assert!(Canvas::new(&mut bytes, 4, 4).is_ok());
+}
+
+#[test]
+fn test_canvas_draw_str_reads_packed_font_rows_at_size_24() {
+    let glyph_bytes = 24 * 24 / 16;
+    let mut font_bytes = vec![0u8; 128 * glyph_bytes];
+    // 'A': one front pixel at source (0, 1). A 24px row is 12 bits wide, so
+    // source row 1 starts at bit 12: byte 1, bit 3 (MSB-first 0x08).
+    font_bytes[0x41 * glyph_bytes + 1] = 0x08;
+    let font = Font::from_ascii_bytes(24, &font_bytes).expect("size 24 font is valid");
+    let mut bytes = [0u8; 24 * 24 / 2];
+    {
+        let mut canvas = Canvas::new(&mut bytes, 24, 24).expect("canvas is valid");
+        canvas
+            .draw_str(&font, 24, &test_style(), 0, 0, &[0x41])
+            .expect("draw succeeds");
+    }
+    assert_eq!(pixel_at(&bytes, 24, 0, 1), 1);
+    assert_eq!(count_pixels(&bytes, 1), 1);
+}
+
+#[test]
+fn test_canvas_draw_str_scales_glyph_two_times_for_main() {
+    let font = synthetic_font();
+    let mut bytes = [0u8; 16 * 32 / 2];
+    {
+        let mut canvas = Canvas::new(&mut bytes, 16, 32).expect("canvas is valid");
+        canvas
+            .draw_str(&font, 32, &test_style(), 0, 0, &[0x41])
+            .expect("draw succeeds");
+    }
+    for y in 0..2 {
+        for x in 0..2 {
+            assert_eq!(pixel_at(&bytes, 16, x, y), 1);
+        }
+    }
+    assert_ne!(pixel_at(&bytes, 16, 2, 0), 1);
+    assert_eq!(count_pixels(&bytes, 1), 4);
+}
+
+#[test]
+fn test_canvas_draw_str_edge_equal_foreground_does_not_cascade() {
+    let font = synthetic_font();
+    let mut bytes = [0u8; 16 * 16 / 2];
+    let style = OsdStyle {
+        foreground: 1,
+        background: 2,
+        edge: 1,
+        alpha: 80,
+    };
+    {
+        let mut canvas = Canvas::new(&mut bytes, 16, 16).expect("canvas is valid");
+        canvas
+            .draw_str(&font, 16, &style, 0, 0, &[0x41])
+            .expect("draw succeeds");
+    }
+    // One glyph pixel plus its two edge pixels, but no propagation beyond.
+    assert_eq!(count_pixels(&bytes, 1), 3);
+    assert_eq!(pixel_at(&bytes, 16, 1, 1), 2);
+    assert_eq!(pixel_at(&bytes, 16, 2, 0), 2);
+}
+
+#[test]
+fn test_canvas_draw_str_clears_stale_outline_on_redraw() {
+    let font = synthetic_font();
+    let mut bytes = [0u8; 16 * 32 / 2];
+    // Adjacent canvas content outside the halo must survive the redraw.
+    bytes[20 * 8 + 5] = 0x05;
+    {
+        let mut canvas = Canvas::new(&mut bytes, 16, 32).expect("canvas is valid");
+        canvas
+            .draw_str(&font, 16, &test_style(), 1, 1, &[0x41])
+            .expect("draw succeeds");
+    }
+    assert_eq!(pixel_at(&bytes, 16, 1, 0), 3);
+    assert_eq!(pixel_at(&bytes, 16, 0, 1), 3);
+    {
+        let mut canvas = Canvas::new(&mut bytes, 16, 32).expect("canvas is valid");
+        canvas
+            .draw_str(&font, 16, &test_style(), 1, 1, &[0x20])
+            .expect("redraw succeeds");
+    }
+    assert_eq!(pixel_at(&bytes, 16, 1, 0), 2);
+    assert_eq!(pixel_at(&bytes, 16, 0, 1), 2);
+    assert_eq!(pixel_at(&bytes, 16, 10, 20), 5);
 }
 
 #[test]

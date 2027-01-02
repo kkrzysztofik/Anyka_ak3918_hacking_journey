@@ -7,6 +7,8 @@
 //! address, geometry, and the rect position set by [`Osd::set_rect`],
 //! mirroring the vendor `draw_osd` payload.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::sys::ion::{IonBuffer, IonPool};
 use crate::sys::isp::IspDevice;
 use crate::vi::{Resolution, Vi};
@@ -18,6 +20,25 @@ use super::{Canvas, Font, OsdChannel, OsdError, OsdStyle};
 const MAIN_CANVAS_MAX_WIDTH: u32 = 1024;
 /// Sub-channel canvas width cap, matching `ak_osd_get_max_rect`.
 const SUB_CANVAS_MAX_WIDTH: u32 = 640;
+
+static OSD_OWNER: AtomicBool = AtomicBool::new(false);
+
+struct OsdOwner;
+
+impl OsdOwner {
+    fn claim() -> Result<Self, OsdError> {
+        OSD_OWNER
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self)
+            .map_err(|_| OsdError::AlreadyOpen)
+    }
+}
+
+impl Drop for OsdOwner {
+    fn drop(&mut self) {
+        OSD_OWNER.store(false, Ordering::Release);
+    }
+}
 
 /// Maximum canvas dimensions for a channel: width capped at 1024 (main)
 /// or 640 (sub), height unchanged.
@@ -91,30 +112,32 @@ pub struct Osd {
     style: OsdStyle,
     main: ChannelState,
     sub: ChannelState,
+    // Declared last so exclusive ownership is released after buffers drop.
+    _owner: OsdOwner,
 }
 
 impl Osd {
-    /// Opens the OSD session on the VI session's shared ISP device, uploads
-    /// the default colour table, and initialises the channel states. No
-    /// canvas is allocated until [`Osd::set_rect`] succeeds.
+    /// Opens the OSD session on the VI session's shared ISP device, using the
+    /// VI session's normalized channel resolutions, uploads the default colour
+    /// table, and initialises the channel states. No canvas is allocated until
+    /// [`Osd::set_rect`] succeeds. Only one OSD session may be open per process.
+    ///
+    /// The VI session must already have completed [`Vi::set_channel_attr`].
     ///
     /// # Errors
     ///
-    /// Returns [`OsdError::InvalidRect`] for a zero resolution and
-    /// [`OsdError::Isp`] when the VI session has no shared ISP device or the
-    /// colour table is rejected.
-    pub fn open(
-        pool: IonPool,
-        font: Font,
-        main: Resolution,
-        sub: Resolution,
-        vi: &Vi,
-    ) -> Result<Self, OsdError> {
+    /// Returns [`OsdError::Vi`] when the VI session has no configured geometry
+    /// or cannot provide its shared ISP device, [`OsdError::AlreadyOpen`] when
+    /// another OSD session is open, [`OsdError::InvalidRect`] for a zero
+    /// resolution, and [`OsdError::Isp`] when the colour table is rejected.
+    pub fn open(pool: IonPool, font: Font, vi: &Vi) -> Result<Self, OsdError> {
+        let (main, sub) = vi.channel_geometry()?;
         for resolution in [main, sub] {
             if resolution.width == 0 || resolution.height == 0 {
                 return Err(OsdError::InvalidRect);
             }
         }
+        let owner = OsdOwner::claim()?;
         let isp = vi.isp_user_param_device().map_err(OsdError::Isp)?;
         isp.set_user_param(&user_param::color_table(&DEFAULT_COLOR_TABLE))
             .map_err(OsdError::Isp)?;
@@ -135,16 +158,17 @@ impl Osd {
                 x: 0,
                 y: 0,
             },
+            _owner: owner,
         })
     }
 
     /// The maximum canvas dimensions for a channel.
-    pub fn channel_dims(&self, channel: OsdChannel) -> Result<Resolution, OsdError> {
+    pub fn channel_dims(&self, channel: OsdChannel) -> Resolution {
         let video = match channel {
             OsdChannel::Main => self.main.video,
             OsdChannel::Sub => self.sub.video,
         };
-        Ok(channel_canvas_max(video, channel))
+        channel_canvas_max(video, channel)
     }
 
     /// Sets the drawing style. Existing canvas pixels keep their old palette
@@ -162,9 +186,11 @@ impl Osd {
     /// Positions and (re)sizes the channel canvas.
     ///
     /// When the dimensions do not change, only the position is updated. When
-    /// they change, fresh ION buffers are allocated and the channel MEM
-    /// attribute is sent; on failure the new buffers are dropped and the
-    /// previous working canvas is kept.
+    /// they change, any existing channel context is disabled, fresh ION buffers
+    /// are allocated, and the channel MEM attribute is sent. On failure the
+    /// new buffers are dropped and the previous canvas is kept; if the MEM send
+    /// fails after the disable, the old canvas stays allocated but disabled
+    /// until the next draw or enable.
     ///
     /// # Errors
     ///
@@ -207,9 +233,15 @@ impl Osd {
         let bitmap_size = (width as usize * height as usize) / 2;
         let dma_size = width as usize * height as usize;
         let dma_size32 = u32::try_from(dma_size).map_err(|_| OsdError::InvalidRect)?;
+        let had_canvas = state.canvas.is_some();
         let mut bitmap = self.pool.alloc(bitmap_size)?;
         bitmap.bytes_mut().fill(0);
         let dma = self.pool.alloc(dma_size)?;
+        if had_canvas {
+            self.isp
+                .set_user_param(&user_param::osd_disabled(channel))
+                .map_err(OsdError::Isp)?;
+        }
         self.isp
             .set_user_param(&user_param::osd_mem(channel, dma.phys(), dma_size32))
             .map_err(OsdError::Isp)?;
@@ -226,6 +258,11 @@ impl Osd {
 
     /// Draws ASCII glyphs into the channel canvas, each `glyph_height`
     /// pixels tall, then registers the canvas with the ISP.
+    ///
+    /// Drawing re-enables the channel (`enable = 1`), even if it was disabled.
+    /// The one-pixel halo around the drawn cells is reset to the background so
+    /// redrawing at the same origin clears stale outlines; removed trailing
+    /// cells still need [`Osd::clear`] or space padding.
     ///
     /// # Errors
     ///
@@ -261,6 +298,8 @@ impl Osd {
     /// Zeroes a rectangle in the channel canvas, then registers the canvas
     /// with the ISP.
     ///
+    /// Clearing re-enables the channel (`enable = 1`), even if it was disabled.
+    ///
     /// # Errors
     ///
     /// Returns [`OsdError::NotConfigured`] without a canvas,
@@ -286,8 +325,10 @@ impl Osd {
         self.send_context(channel)
     }
 
-    /// Enables or disables the channel overlay. Enabling requires a
-    /// configured canvas and re-sends its context attribute.
+    /// Enables or disables the channel overlay. Enabling requires a configured
+    /// canvas and re-sends its context attribute. Drawing or clearing a channel
+    /// re-enables it, so call this with `false` again after any redraw if the
+    /// overlay must remain off.
     ///
     /// # Errors
     ///

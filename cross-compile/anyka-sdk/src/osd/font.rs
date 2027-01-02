@@ -4,7 +4,8 @@
 //! The camera font file (`/usr/local/ak_font_16.bin`) holds GB2312 data;
 //! only the first `128 * glyph_bytes` bytes are the ASCII table used here.
 //! Each glyph is `size * size / 16` bytes, laid out row-major with MSB-first
-//! bits, `size / 2` pixels wide and `size` pixels tall.
+//! bits, `size / 2` pixels wide and `size` pixels tall. Rows are packed
+//! continuously with no byte padding, so odd-width rows cross byte boundaries.
 
 use std::fs::File;
 use std::io::Read;

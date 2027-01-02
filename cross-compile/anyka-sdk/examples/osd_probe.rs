@@ -194,21 +194,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     for (index, channel) in [OsdChannel::Main, OsdChannel::Sub].into_iter().enumerate() {
         metrics[index] = (font.glyph_height(channel), font.advance(channel));
     }
-    let main_res = Resolution {
-        width: MAIN_WIDTH,
-        height: MAIN_HEIGHT,
-    };
-    let sub_res = Resolution {
-        width: SUB_WIDTH,
-        height: SUB_HEIGHT,
-    };
-    let mut osd = Osd::open(pool.clone(), font, main_res, sub_res, &vi)?;
+    let mut osd = Osd::open(pool.clone(), font, &vi)?;
     let mut dims = [Resolution {
         width: 0,
         height: 0,
     }; 2];
     for (index, channel) in [OsdChannel::Main, OsdChannel::Sub].into_iter().enumerate() {
-        dims[index] = osd.channel_dims(channel)?;
+        dims[index] = osd.channel_dims(channel);
         println!(
             "channel {name}: canvas {width}x{height}",
             name = channel_name(channel),
@@ -262,20 +254,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     capture_label(&mut vi, &prefix, "off", frames)?;
 
-    // Re-enable and redraw.
+    // Re-enable only. The canvas still holds the label and TIMESTAMP_UPDATE,
+    // so this checks that set_enabled(true) itself restores the overlay.
     for channel in [OsdChannel::Main, OsdChannel::Sub] {
         osd.set_enabled(channel, true)?;
-    }
-    for (index, channel) in [OsdChannel::Main, OsdChannel::Sub].into_iter().enumerate() {
-        let (glyph_height, advance) = metrics[index];
-        draw_strings(
-            &mut osd,
-            channel,
-            dims[index],
-            glyph_height,
-            advance,
-            TIMESTAMP_UPDATE,
-        )?;
     }
     capture_label(&mut vi, &prefix, "reenable", frames)?;
 

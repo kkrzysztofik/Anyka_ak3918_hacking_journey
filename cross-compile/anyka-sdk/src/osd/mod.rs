@@ -11,6 +11,7 @@ use std::io;
 use thiserror::Error;
 
 use crate::sys::ion::IonError;
+use crate::vi::ViError;
 
 mod canvas;
 mod font;
@@ -43,6 +44,7 @@ pub struct OsdStyle {
     /// Palette index for the one-pixel edge (0..=15).
     pub edge: u8,
     /// Blend alpha in 1..=100; the ISP receives `alpha * 15 / 100`.
+    /// Larger values are more transparent (vendor `CRYSTAL_CLEAR_ALPHA = 15`).
     pub alpha: u8,
 }
 
@@ -93,6 +95,12 @@ pub enum OsdError {
     /// An ISP user-parameter ioctl failed.
     #[error("ISP user parameter ioctl failed: {0}")]
     Isp(io::Error),
+    /// The VI session is not configured or cannot supply its geometry.
+    #[error("VI session unavailable: {0}")]
+    Vi(#[from] ViError),
+    /// Another OSD session already owns the ISP overlay planes.
+    #[error("another OSD session is already open")]
+    AlreadyOpen,
     /// An ION canvas allocation failed.
     #[error("ION allocation failed: {0}")]
     Ion(#[from] IonError),

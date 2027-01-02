@@ -44,12 +44,18 @@ impl<'a> Canvas<'a> {
     /// Draw `glyphs` at (`x`, `y`) with each glyph `glyph_height` pixels
     /// tall, then paint the edge colour around the front pixels.
     ///
+    /// The one-pixel halo around the drawn cells is reset to the background
+    /// before edges are painted, so redrawing at the same origin does not leave
+    /// stale outline pixels. Removed trailing cells need `clear` or space
+    /// padding from the caller.
+    ///
     /// # Errors
     ///
     /// Returns [`OsdError::GlyphCount`] for empty or oversized glyph lists,
     /// [`OsdError::UnsupportedGlyph`] for codes >= 0x80, and
     /// [`OsdError::OutOfBounds`]/[`OsdError::InvalidRect`] for origins or
-    /// geometry outside the canvas. Rejected calls never touch the canvas.
+    /// geometry outside the canvas, including when no glyph fits before the
+    /// right edge. Rejected calls never touch the canvas.
     pub(crate) fn draw_str(
         &mut self,
         font: &Font,
@@ -85,7 +91,6 @@ impl<'a> Canvas<'a> {
         let cell_width = glyph_height / 2;
         let file_size = u32::from(font.size());
         let src_width = file_size / 2;
-        let row_bytes = file_size as usize / 16;
         let mut cursor_x = origin_x;
         let mut drawn: Option<(u32, u32, u32, u32)> = None;
 
@@ -102,8 +107,9 @@ impl<'a> Canvas<'a> {
                 for col in 0..cell_width {
                     let src_x =
                         (u64::from(col) * u64::from(src_width) / u64::from(cell_width)) as usize;
-                    let byte = glyph[src_y * row_bytes + src_x / 8];
-                    let front = (byte >> (7 - (src_x % 8))) & 1 != 0;
+                    let bit = src_y * src_width as usize + src_x;
+                    let byte = glyph[bit / 8];
+                    let front = (byte >> (7 - (bit % 8))) & 1 != 0;
                     let value = if front {
                         style.foreground
                     } else {
@@ -129,9 +135,22 @@ impl<'a> Canvas<'a> {
             cursor_x += cell_width;
         }
 
-        if let Some((min_x, min_y, max_x, max_y)) = drawn {
-            self.draw_edge(min_x, min_y, max_x, max_y, style);
+        let Some((min_x, min_y, max_x, max_y)) = drawn else {
+            return Err(OsdError::OutOfBounds);
+        };
+
+        let x0 = min_x.saturating_sub(1);
+        let y0 = min_y.saturating_sub(1);
+        let x1 = (max_x + 1).min(self.width);
+        let y1 = (max_y + 1).min(self.height);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                if px < min_x || px >= max_x || py < min_y || py >= max_y {
+                    self.set_pixel(px, py, style.background);
+                }
+            }
         }
+        self.draw_edge(x0, y0, x1, y1, style);
         Ok(())
     }
 
@@ -188,26 +207,50 @@ impl<'a> Canvas<'a> {
     }
 
     /// Paint the edge colour on non-front pixels with a front four-neighbour
-    /// inside the one-pixel expanded drawn bounding box.
-    fn draw_edge(&mut self, min_x: u32, min_y: u32, max_x: u32, max_y: u32, style: &OsdStyle) {
-        let x0 = min_x.saturating_sub(1);
-        let y0 = min_y.saturating_sub(1);
-        let x1 = (max_x + 1).min(self.width);
-        let y1 = (max_y + 1).min(self.height);
+    /// inside the one-pixel expanded drawn bounding box. Foreground rows are
+    /// snapshotted before painting, so an edge colour equal to the foreground
+    /// cannot propagate across the box.
+    fn draw_edge(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, style: &OsdStyle) {
+        let row_len = (x1 - x0) as usize;
+        let mut prev = vec![false; row_len];
+        let mut cur = self.foreground_row(y0, x0, x1, style.foreground);
+        let mut next = if y0 + 1 < y1 {
+            self.foreground_row(y0 + 1, x0, x1, style.foreground)
+        } else {
+            vec![false; row_len]
+        };
         for py in y0..y1 {
-            for px in x0..x1 {
-                if self.get_pixel(px, py) == style.foreground {
+            let mut edges = Vec::new();
+            for (index, px) in (x0..x1).enumerate() {
+                if cur[index] {
                     continue;
                 }
-                let adjacent = (px > 0 && self.get_pixel(px - 1, py) == style.foreground)
-                    || (px + 1 < self.width && self.get_pixel(px + 1, py) == style.foreground)
-                    || (py > 0 && self.get_pixel(px, py - 1) == style.foreground)
-                    || (py + 1 < self.height && self.get_pixel(px, py + 1) == style.foreground);
+                let adjacent = (index > 0 && cur[index - 1])
+                    || (index + 1 < row_len && cur[index + 1])
+                    || prev[index]
+                    || next[index];
                 if adjacent {
-                    self.set_pixel(px, py, style.edge);
+                    edges.push(px);
                 }
             }
+            for px in edges {
+                self.set_pixel(px, py, style.edge);
+            }
+            prev = cur;
+            cur = next;
+            let next_y = py + 2;
+            next = if next_y < y1 {
+                self.foreground_row(next_y, x0, x1, style.foreground)
+            } else {
+                vec![false; row_len]
+            };
         }
+    }
+
+    fn foreground_row(&self, y: u32, x0: u32, x1: u32, foreground: u8) -> Vec<bool> {
+        (x0..x1)
+            .map(|x| self.get_pixel(x, y) == foreground)
+            .collect()
     }
 
     fn get_pixel(&self, x: u32, y: u32) -> u8 {
