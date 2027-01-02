@@ -1,7 +1,7 @@
 # Rust vendor-daemon core (Phase 6a) — Design
 
 **Date:** 2027-01-02
-**Status:** Proposed (awaiting operator approval)
+**Status:** Approved (operator approved 2027-01-02; separate daemon retained for Phase 6)
 **Parent plan:** [2026-12-31-anyka-sdk-rust.md](2026-12-31-anyka-sdk-rust.md) (Phase 6)
 **Parent design:** [2026-12-31-anyka-sdk-rust-design.md](2026-12-31-anyka-sdk-rust-design.md)
 
