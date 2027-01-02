@@ -19,11 +19,16 @@ use anyka_sdk::sys::ion::IonPool;
 use anyka_sdk::venc::{EncoderSpec, VencService};
 use anyka_sdk::vi::Vi;
 
-use crate::handlers::{decode, osd, venc, vi};
+use crate::handlers::{decode, isp, osd, venc, vi};
 use crate::object::ObjectTable;
 use crate::protocol::{
-    CMD_GET_ERROR_NO, CMD_GET_ERROR_STR, CMD_OSD_DRAW_STR, CMD_OSD_INIT, CMD_OSD_SET_ENABLE,
-    CMD_OSD_SET_RECT, CMD_OSD_SET_STYLE, CMD_VENC_CANCEL_STREAM, CMD_VENC_CLOSE, CMD_VENC_OPEN,
+    CMD_GET_ERROR_NO, CMD_GET_ERROR_STR, CMD_ISP_AE_GET_RUN_INFO, CMD_ISP_GET_AE_ATTR,
+    CMD_ISP_GET_AE_LUMA, CMD_ISP_GET_AWB_STAT, CMD_ISP_GET_BLC, CMD_ISP_GET_LUM_FACTOR,
+    CMD_ISP_GET_MWB_ATTR, CMD_ISP_SET_BLC, CMD_ISP_SET_BRIGHTNESS, CMD_ISP_SET_CONTRAST,
+    CMD_ISP_SET_HUE, CMD_ISP_SET_IR_FILTER, CMD_ISP_SET_MWB_ATTR, CMD_ISP_SET_POWER_HZ,
+    CMD_ISP_SET_SATURATION, CMD_ISP_SET_SHARPNESS, CMD_ISP_SET_STYLE_ID, CMD_ISP_SET_WB_TYPE,
+    CMD_ISP_SET_WDR, CMD_OSD_DRAW_STR, CMD_OSD_INIT, CMD_OSD_SET_ENABLE, CMD_OSD_SET_RECT,
+    CMD_OSD_SET_STYLE, CMD_VENC_CANCEL_STREAM, CMD_VENC_CLOSE, CMD_VENC_OPEN,
     CMD_VENC_REQUEST_STREAM, CMD_VENC_SET_CFG_PATH, CMD_VENC_SET_IFRAME, CMD_VENC_SET_RC,
     CMD_VENC_START_PUSH, CMD_VENC_STOP_PUSH, CMD_VI_CAPTURE_OFF, CMD_VI_CAPTURE_ON, CMD_VI_CLOSE,
     CMD_VI_GET_SENSOR_RESOLUTION, CMD_VI_MATCH_SENSOR, CMD_VI_OPEN, CMD_VI_SET_CHANNEL_ATTR,
@@ -141,6 +146,25 @@ impl CommandHandler for Backend {
             CMD_OSD_DRAW_STR => osd::draw_str(self, payload),
             CMD_OSD_SET_ENABLE => osd::set_enable(self, payload),
             CMD_OSD_SET_STYLE => osd::set_style(self, payload),
+            CMD_ISP_SET_BRIGHTNESS
+            | CMD_ISP_SET_CONTRAST
+            | CMD_ISP_SET_SATURATION
+            | CMD_ISP_SET_SHARPNESS
+            | CMD_ISP_SET_IR_FILTER
+            | CMD_ISP_SET_WDR
+            | CMD_ISP_GET_AE_LUMA
+            | CMD_ISP_GET_LUM_FACTOR
+            | CMD_ISP_GET_AE_ATTR
+            | CMD_ISP_GET_AWB_STAT
+            | CMD_ISP_SET_BLC
+            | CMD_ISP_SET_WB_TYPE
+            | CMD_ISP_SET_MWB_ATTR
+            | CMD_ISP_GET_MWB_ATTR
+            | CMD_ISP_SET_HUE
+            | CMD_ISP_SET_POWER_HZ
+            | CMD_ISP_SET_STYLE_ID
+            | CMD_ISP_GET_BLC
+            | CMD_ISP_AE_GET_RUN_INFO => isp::handle(self, command, payload),
             CMD_VENC_SET_CFG_PATH => venc::set_cfg_path(self, payload),
             CMD_VENC_OPEN => venc::open(self, payload),
             CMD_VENC_CLOSE => venc::close(self, payload),
