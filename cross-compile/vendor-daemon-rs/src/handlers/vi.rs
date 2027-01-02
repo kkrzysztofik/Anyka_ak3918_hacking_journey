@@ -276,6 +276,10 @@ pub(crate) fn capture(
         if on {
             vi.capture_on()
         } else {
+            // OSD disable ioctls must run while capture is still active; after
+            // capture stops they can block in the ISP driver. Normal onvif
+            // teardown sends VI_CAPTURE_OFF before VI_CLOSE, so drop OSD here.
+            backend.osd = None;
             vi.capture_off()
         }
     };

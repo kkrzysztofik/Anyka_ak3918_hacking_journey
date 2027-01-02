@@ -506,16 +506,17 @@ fn test_close_removes_token_and_second_close_is_stale() {
 
 // ---- Task 7: VENC_START_PUSH / VENC_STOP_PUSH -----------------------------
 
-/// A video source that ends immediately: the worker exits cleanly on its
-/// first poll, but the slot stays active until stopped.
-struct ClosedSource;
+/// A video source that stays active until stopped: each poll times out after
+/// a short wait, so the slot is deterministically Active until stopped.
+struct IdleSource;
 
-impl VideoPushSource for ClosedSource {
+impl VideoPushSource for IdleSource {
     fn poll_frame(
         &mut self,
         _timeout: Duration,
     ) -> Result<crate::push::VideoFrame, crate::push::SourceError> {
-        Err(crate::push::SourceError::Closed)
+        std::thread::sleep(Duration::from_millis(1));
+        Err(crate::push::SourceError::Timeout)
     }
 }
 
@@ -590,7 +591,7 @@ fn test_start_push_policy_runs_before_token_resolve() {
     // slot policy runs before the resolve (C order).
     backend
         .push
-        .start_video(STREAM_MAIN, Box::new(ClosedSource))
+        .start_video(STREAM_MAIN, Box::new(IdleSource))
         .expect("start push");
     assert_eq!(
         reply_of(backend.handle(&ctx, CMD_VENC_START_PUSH, &payload)).0,
@@ -650,7 +651,7 @@ fn test_stop_push_single_all_and_unknown_ids() {
     // Stop one active slot.
     backend
         .push
-        .start_video(STREAM_SUB, Box::new(ClosedSource))
+        .start_video(STREAM_SUB, Box::new(IdleSource))
         .expect("start push");
     assert_eq!(
         reply_of(backend.handle(&ctx, CMD_VENC_STOP_PUSH, &STREAM_SUB.to_le_bytes())).0,

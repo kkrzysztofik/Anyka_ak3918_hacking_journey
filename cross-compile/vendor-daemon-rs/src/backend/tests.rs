@@ -217,17 +217,17 @@ fn test_short_payloads_are_rejected_without_recording() {
 
 // ---- Task 7: on_exit tears the push workers down --------------------------
 
-/// A video source that ends immediately: the worker exits cleanly on its
-/// first poll. The slot still counts as active until `on_exit` stops it,
-/// which is all the clean-shutdown path needs to exercise.
-struct ImmediatelyClosedSource;
+/// A video source that stays active until stopped: each poll times out after
+/// a short wait, so the slot remains Active for deterministic assertions.
+struct IdleSource;
 
-impl VideoPushSource for ImmediatelyClosedSource {
+impl VideoPushSource for IdleSource {
     fn poll_frame(
         &mut self,
         _timeout: std::time::Duration,
     ) -> Result<crate::push::VideoFrame, crate::push::SourceError> {
-        Err(crate::push::SourceError::Closed)
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        Err(crate::push::SourceError::Timeout)
     }
 }
 
@@ -237,7 +237,7 @@ fn test_on_exit_clean_shutdown_stops_push_workers() {
     let mut backend = Backend::new(ctx.clone());
     backend
         .push
-        .start_video(STREAM_MAIN, Box::new(ImmediatelyClosedSource))
+        .start_video(STREAM_MAIN, Box::new(IdleSource))
         .expect("start push");
     assert_eq!(backend.push.slot_status(STREAM_MAIN), SlotStatus::Active);
     backend.on_exit(&ctx, ServerExit::CleanShutdown);
