@@ -5,9 +5,6 @@
 //! PCM paths: the ioctl numbers, the `akpcm_pars`/`akpcm_features` layouts,
 //! and the buffer types mirror the vendor `include_inner/akpcm.h` on 32-bit
 //! ARM. Everything above talks to the device through the [`PcmPort`] seam.
-// The `Ai`/`Ao` consumers land in the following tasks; drop this allow once
-// every item below has a caller.
-#![allow(dead_code)]
 
 use std::fs::{File, OpenOptions};
 use std::io;

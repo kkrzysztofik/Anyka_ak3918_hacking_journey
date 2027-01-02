@@ -3,8 +3,10 @@
 
 pub mod aac;
 pub mod ai;
+pub mod ao;
 
 pub use ai::{Ai, AiConfig, InputSource, PcmFrame};
+pub use ao::{Ao, AoConfig, PlayStatus};
 
 /// Errors shared by the PCM capture and playback paths.
 #[derive(Debug, thiserror::Error)]
