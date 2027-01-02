@@ -92,8 +92,14 @@ pins:
   `GET_ERROR_NO`/`GET_ERROR_STR` report a daemon-maintained last error.
 - **Health of wedged workers:** push workers use a completion channel for a
   bounded 3 s stop. A worker that does not finish is marked `join_pending` and
-  refused for reuse; shutdown treats any wedged worker as fatal (`_exit(1)`)
+  refused for reuse; shutdown treats any wedged worker as fatal
+  (`sys::exit_now(1)`)
   rather than returning 0 with a skipped ring teardown.
+- **Audio chain stop paths:** the C daemon tears down the ADC/AAC chain on
+  `AUDIO_STOP_PUSH` and stop-all, but leaves it open on a single
+  `VENC_STOP_PUSH` for stream id 2. The Rust daemon tears the chain down on
+  every path that stops the audio slot, so a stopped worker never leaves the
+  ADC/AAC open.
 
 ## SDK design
 
@@ -216,19 +222,22 @@ pub trait CommandHandler {
 Add `Server::run_until(self, handler, shutdown: &AtomicBool) -> ServerExit`; the
 existing `Server::run` delegates with a never-set flag. The hook runs after the
 poll loop ends and before the core's cleanup. On `ServerExit::Crash` the binary
-hook calls `libc::_exit(1)` immediately, preserving the C crash-only behavior
+hook calls `sys::exit_now(1)` immediately, preserving the C crash-only behavior
 (no ring unmap/unlink, no socket cleanup; `anyka-init` restarts the pair). On
 `ServerExit::CleanShutdown` (CMD_SHUTDOWN or SIGINT/SIGTERM/SIGHUP) the hook
 stops the three push workers and the audio chain, detaches any live
 `VencService` workers, and returns; the core then sets the ring SHUTDOWN flag,
 clears frame channels, unlinks sockets, and drops the ring. If a push worker
-cannot be joined within 3 s, the hook logs and calls `_exit(1)`; no ring is
+cannot be joined within 3 s, the hook logs and calls `sys::exit_now(1)`; no ring is
 unmapped under a possibly live worker.
 
 Signals are installed in `sys` (unsafe confined there), with SIGINT/SIGTERM/
-SIGHUP setting the shared shutdown flag, a second signal calling `_exit(128+
-sig)`, and SIGPIPE ignored. `Server::run_until` checks the flag before and after
-the bounded poll wait, so shutdown is observed within ~1 s, matching C.
+SIGHUP setting the shared shutdown flag, a second signal calling
+`sys::exit_now(128+sig)`, and SIGPIPE ignored. The safe `sys::exit_now`
+wrapper is the only process-exit call used outside `sys`; signal handlers and
+worker threads call it rather than `libc` directly. `Server::run_until` checks
+the flag before and after the bounded poll wait, so shutdown is observed within
+~1 s, matching C.
 
 Logging is a small dependency-free module: `VENDOR_DAEMON_LOG_FILE` (default
 `/mnt/logs/vendor_daemon.log`), `VENDOR_DAEMON_LOG_LEVEL` (trace/debug/info/
@@ -246,7 +255,7 @@ last-error cell. `BackendObject` variants are `Vi(Vi)`, `Venc(VencSpec)`,
 `Stream(Arc<VencStream>)`, `Ai(AiToken)`, and `Aenc(AencToken)`. The daemon
 tracks the live VI token so ISP/OSD handlers can find the sole VI like C's
 `isp_first_vi`. Token resolution failures return `VD_STATUS_STALE_EPOCH` except
-`OSD_INIT`, where C returns `STATUS_ERROR`.
+`OSD_INIT` and `OSD_SET_RECT`, where C returns `STATUS_ERROR`.
 
 `VI_MATCH_SENSOR` calls `SensorCfg::load` and stores the parsed configuration;
 `VI_OPEN` accepts `VIDEO_DEV0`, creates the IonPool if needed, opens/clones `Vi`,
@@ -272,13 +281,14 @@ push manager.
 
 `OSD_INIT` loads the fixed font `/usr/local/ak_font_16.bin` at size 16, drops any
 existing OSD session, opens `Osd` against the VI, and returns the two channel
-dims as four i32s. `OSD_SET_RECT` validates channel 0..=1 and rect 0..=2 and
-maps to the channel canvas; `OSD_DRAW_STR` validates 1..=128 glyphs and bounds
+dims as four i32s. `OSD_SET_RECT` resolves the 8-byte VI token (invalid token
+is `STATUS_ERROR`), validates channel 0..=1 and rect 0..=2, and maps to the
+channel canvas; `OSD_DRAW_STR` validates 1..=128 glyphs and bounds
 the rect, decodes little-endian glyphs, and calls `draw_str`; `OSD_SET_ENABLE`
 maps rect to the channel enable; `OSD_SET_STYLE` validates 0..=15 palette and
 1..=100 alpha and calls `set_style`.
 
-All ISP command handlers resolve the live VI token and dispatch to the new `Vi`
+All ISP command handlers resolve the sole live VI object and dispatch to the new `Vi`
 methods. BLC and MWB commands return the SDK's raw bytes; `ISP_SET_IR_FILTER`
 maps nonzero to `set_day_night_mode(true)`; `ISP_GET_AE_LUMA` returns one byte;
 `ISP_GET_LUM_FACTOR` returns one i32; `ISP_GET_AWB_STAT` returns ten i32s;
@@ -297,7 +307,9 @@ validates the sound request and hands it to the event-sound player; busy returns
 
 `CMD_GET_ERROR_NO`/`CMD_GET_ERROR_STR` return the last error number/message
 recorded when a handler maps a failed SDK call; success operations do not clear
-it. Unknown commands and core-handled commands never reach the handler.
+it. `GET_ERROR_NO` returns a 4-byte i32 and `GET_ERROR_STR` returns a
+NUL-terminated message (including the terminator). Unknown commands and
+core-handled commands never reach the handler.
 
 ### Push workers and ring policy
 
@@ -307,7 +319,8 @@ video. `VENC_START_PUSH` resolves the stream token, validates stream id 0/1,
 and starts a worker; `VENC_STOP_PUSH` with a u32 stops one slot, and an empty
 payload stops all three. Starting a slot is idempotent while active and refused
 while join-pending. The first active push slot resets the ring; subsequent
-starts do not. `AUDIO_STOP_PUSH` and stop-all also tear down the audio chain.
+starts do not. `AUDIO_STOP_PUSH`, stop-all, and a single `VENC_STOP_PUSH` for
+stream id 2 also tear down the audio chain.
 
 Video workers use the 6a `VideoClock`: normalize each `EncodedFrame` timestamp,
 map `is_intra` to I else P, sequence as u32, write with the ring's existing
@@ -320,8 +333,8 @@ without a notification. Main-stream frame counts every 300 are written to
 `/tmp/vd_heartbeat` using `O_NOFOLLOW|O_NONBLOCK`, regular-file check, 0644.
 
 No-data policy: a 5 ms receive timeout increments a consecutive counter; at
-200 a warning is logged; at 6000 (~30 s) the worker performs the crash-only
-process exit (`_exit(1)`). A normal frame resets the counter. `StreamClosed`
+200 a warning is logged; at 6000 (~30 s) the worker calls `sys::exit_now(1)`
+for the crash-only process exit. A normal frame resets the counter. `StreamClosed`
 causes a clean worker exit; fatal backend failures exit 1. The ring supports
 new `note_overflow`, `note_eviction`, and `note_dropped` counter increments.
 
