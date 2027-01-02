@@ -12,6 +12,30 @@ const ISP_DEVICE: &str = "/dev/isp_char";
 
 pub(crate) const AK_ISP_SET_3D_NR_REF: u32 = 0x4004_4967;
 pub(crate) const AK_ISP_INIT_SENSOR_DEV: u32 = 0x4004_4969;
+pub(crate) const AK_ISP_SET_USER_PARAMS: u32 = 0x4004_496d;
+pub(crate) const AK_ISP_USER_CID_SET_OSD_COLOR_TABLE_ATTR: u32 = 0x4005_490a;
+pub(crate) const AK_ISP_USER_CID_SET_MAIN_CHANNEL_OSD_CONTEXT_ATTR: u32 = 0x4005_490b;
+pub(crate) const AK_ISP_USER_CID_SET_SUB_CHANNEL_OSD_CONTEXT_ATTR: u32 = 0x4005_490c;
+pub(crate) const AK_ISP_USER_CID_SET_MAIN_CHANNEL_OSD_MEM_ATTR: u32 = 0x4005_490d;
+pub(crate) const AK_ISP_USER_CID_SET_SUB_CHANNEL_OSD_MEM_ATTR: u32 = 0x4005_490e;
+
+/// OSD user-parameter payload: a command id plus the 128 data bytes the
+/// Anyka ISP driver reads (132 bytes total, matching the vendor ABI).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IspUserParam {
+    pub(crate) id: u32,
+    pub(crate) data: [u8; 128],
+}
+
+impl Default for IspUserParam {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            data: [0; 128],
+        }
+    }
+}
 
 #[allow(dead_code)]
 #[repr(C)]
@@ -107,6 +131,13 @@ impl IspDevice {
         self.ioctl_raw(
             AK_ISP_SET_3D_NR_REF,
             attr as *const Isp3dNrRef as *mut c_void,
+        )
+    }
+
+    pub(crate) fn set_user_param(&self, param: &IspUserParam) -> io::Result<()> {
+        self.ioctl_raw(
+            AK_ISP_SET_USER_PARAMS,
+            param as *const IspUserParam as *mut c_void,
         )
     }
 }
