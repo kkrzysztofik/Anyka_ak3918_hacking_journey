@@ -13,7 +13,7 @@ const HEADER_SIZE: usize = 512;
 const MAX_SUBFILES: usize = 5;
 const SENSOR_ID_PATH: &str = "/sys/ak_info_dump/sensor_id";
 const SENSOR_IF_PATH: &str = "/sys/ak_info_dump/sensor_if";
-const STYLE_ID_PATH: &str = "/etc/jffs2/styleId";
+pub(crate) const STYLE_ID_PATH: &str = "/etc/jffs2/styleId";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DayConfig {

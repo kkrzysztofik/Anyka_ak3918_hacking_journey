@@ -1,5 +1,7 @@
 use super::*;
 use crate::isp::modules::GOLDEN_MODULE_SPECS;
+use crate::sys::isp::{AK_ISP_GET_AE, AK_ISP_GET_SENSOR_FPS, AK_ISP_SET_AE};
+use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +14,7 @@ struct ModuleCall {
 #[derive(Default)]
 struct FakeState {
     writes: Vec<ModuleCall>,
+    reads: HashMap<u32, Vec<u8>>,
     sensor: Vec<Vec<u8>>,
     refs: Vec<Isp3dNrRef>,
     flip_mirror: Vec<IspFlipMirror>,
@@ -75,6 +78,32 @@ impl IspPort for FakeIsp {
             .expect("fake state")
             .flip_mirror
             .push(*info);
+        Ok(())
+    }
+
+    fn isp_ioctl_read(&mut self, command: u32, out: &mut [u8]) -> io::Result<()> {
+        let state = self.state.lock().expect("fake state");
+        match state.reads.get(&command) {
+            Some(buffer) if buffer.len() == out.len() => {
+                out.copy_from_slice(buffer);
+                Ok(())
+            }
+            Some(_) => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            None => Err(io::Error::from_raw_os_error(libc::ENOTTY)),
+        }
+    }
+
+    fn isp_ioctl_write(&mut self, command: u32, data: &[u8]) -> io::Result<()> {
+        let mut state = self.state.lock().expect("fake state");
+        if let Some((fail_command, errno)) = state.fail_command
+            && fail_command == command
+        {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        state.writes.push(ModuleCall {
+            command,
+            payload: data.to_vec(),
+        });
         Ok(())
     }
 }
@@ -190,4 +219,45 @@ fn test_isp_set_3d_nr_ref_uses_reference_command() {
             ..
         }
     ));
+}
+
+#[test]
+fn test_isp_start_clears_anti_flicker_before_power_hz_recompute() {
+    let mut cfg = fixture_cfg(4);
+    // EXP module: pin exp_step = 1 so a missing startup clear (the vendor
+    // memsets the anti-flicker cache at the end of module init) would
+    // suppress the power-hz exposure-step recompute.
+    let module = cfg.subfiles_mut()[0]
+        .1
+        .modules
+        .iter_mut()
+        .find(|module| module.id == 20)
+        .expect("EXP module");
+    module.bytes[68..72].copy_from_slice(&1u32.to_le_bytes());
+    let (fake, state) = FakeIsp::new();
+    {
+        let mut fake_state = state.lock().expect("fake state");
+        fake_state
+            .reads
+            .insert(AK_ISP_GET_SENSOR_FPS, 25i32.to_le_bytes().to_vec());
+        let mut ae = vec![0u8; 204];
+        ae[0..4].copy_from_slice(&1200u32.to_le_bytes()); // exp_time_max
+        ae[32..36].copy_from_slice(&999u32.to_le_bytes()); // exp_step
+        fake_state.reads.insert(AK_ISP_GET_AE, ae);
+    }
+    let (mut session, diagnostics) = start(&cfg, Box::new(fake)).expect("start ISP");
+    assert!(diagnostics.is_empty());
+    session.set_isp_power_hz(60).expect("60 Hz");
+    let writes = state.lock().expect("fake state").writes.clone();
+    let ae_write = writes
+        .iter()
+        .rev()
+        .find(|call| call.command == AK_ISP_SET_AE)
+        .expect("AE write");
+    // With the startup clear in place, 60 Hz recomputes 1200*25/120 = 250;
+    // without it the cached step 1 would pass the read value 999 through.
+    assert_eq!(
+        u32::from_le_bytes(ae_write.payload[32..36].try_into().expect("step")),
+        250
+    );
 }
