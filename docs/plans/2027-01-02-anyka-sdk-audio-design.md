@@ -245,3 +245,50 @@ healthy afterward. Evidence is saved under
 - Vendor debug readbacks (`IOC_GET_PARS`, `GET_SOURCES`, `GET_GAIN`) and
   `IOC_SET_SPEAKER` state tracking are omitted; only used control paths are ported.
 - The implementation plan is retained until explicit permission to delete it.
+
+## Implementation outcome
+
+Implemented on 2027-01-02 on branch `feat/anyka-sdk-audio` (base `338797d1`).
+Code commits: `64a78d82` (PCM ioctl port), `e721a757` (AI capture), `65932f86`
+(AO playback), `806a7397` (probe), plus parent fixes `40fb3470`, `01acaa95`,
+`94627556`, `be1dc6dd`, and Claude-review fixes `1ae3d3cb`.
+
+Host validation at `1ae3d3cb`: 259 tests pass (42 new over the 217-test
+baseline), `cargo fmt --check`, clippy with `--all-targets -D warnings`, rustdoc
+with `-D warnings`, and the ARM release lib/example build all pass. `readelf -d`
+on `audio_probe` lists only `libgcc_s.so.1` and `libc.so.0`; no
+`libplat_ai`/`libplat_ao`/`libmpi_aenc`/`libakaudiofilter` dependency exists.
+
+Early parent-run camera smoke (192.168.2.198, `vendor-daemon` stopped; pre-review
+binaries `2fb5e38f`, `094a0de6`, `d67a3058`):
+
+- Live AAC captured and host-decoded as AAC-LC at configured rate/channels:
+  8 kHz mono, 16 kHz mono, 16 kHz stereo, and 48 kHz stereo.
+- Event clip `ok.raw` (16 kHz mono): expected 2043 ms, elapsed 2118 ms, status
+  FINISHED.
+- Stress `8000/1`: 5 and 20 cycles both ended fd 4 -> 4 and RSS 452 -> 516 KB
+  (warm-up only; stable at 20 cycles).
+- Hardware findings: ADC `actual_rate` is 8012 Hz for 8000 Hz and 47348 Hz for
+  48000 Hz. Exact and 1% checks rejected valid hardware; the accepted guard is
+  2%. Source/device routing now recovers after a partial unmute failure.
+- Probe bugs found and fixed during smoke: `channels=0` bypassed alignment
+  validation; the amplifier sysfs expected ASCII `0`, not a NUL byte; startup
+  capture data was not discarded (now 360 ms as in the vendor wrapper).
+- Camera was restored after each run; final check was top-level
+  `/api/diagnostics` healthy with `degraded_services: []`.
+
+Claude Code whole-branch review (`338797d1..be1dc6dd`) found no Critical issues
+and four Important issues, all fixed in `1ae3d3cb`: the 360 ms startup policy is
+documented and exercised by the probe; zero-read/zero-write guards now have
+regression tests; the AO 4096-byte chunk cap is tested directly; and partial
+unmute routing state is repaired and tested. Minor fixes in the same commit:
+split input/output volume errors, probe seconds bound and stress speaker
+teardown, corrected allocation sizing/SAFETY and test comments, added `# Errors`
+docs and the `write_pcm` chunking contract. Not adopted from the review:
+refactoring the existing owner guards across OSD/VI/ION and adding an
+`actual_rate` accessor solely for probe output.
+
+Still pending at this checkpoint: PR reviewer findings and the final
+post-review camera gate (which must use the final binary). Remaining known
+gaps: stereo AO playback was not exercised with a stereo clip, audio quality
+was not listened to, and 64 kHz/long-duration capture was not tested.
