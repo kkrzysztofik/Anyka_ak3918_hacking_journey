@@ -7,7 +7,7 @@
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -652,4 +652,227 @@ fn test_frame_notifications_route_main_audio_and_sub() {
 
     send_request(&mut ctrl, CMD_SHUTDOWN, &[]);
     assert!(matches!(exit_of(&rx), ServerExit::CleanShutdown));
+}
+
+// ---- run_until / on_exit tests (Phase 6b Task 4) -------------------------
+
+/// Records the exit kinds the handler saw and whether the ring was still
+/// live when `on_exit` ran.
+#[derive(Clone)]
+struct ExitProbe {
+    exits: Arc<Mutex<Vec<ServerExit>>>,
+    ring_shutdown_at_exit: Arc<Mutex<Option<bool>>>,
+    grabbed: Arc<Mutex<Option<Arc<Mutex<Ring>>>>>,
+}
+
+impl ExitProbe {
+    fn new() -> Self {
+        Self {
+            exits: Arc::new(Mutex::new(Vec::new())),
+            ring_shutdown_at_exit: Arc::new(Mutex::new(None)),
+            grabbed: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+/// Handler that grabs the ring on every command and optionally crashes on
+/// one command id.
+struct ExitRecordingHandler {
+    probe: ExitProbe,
+    crash_on: i32,
+}
+
+impl ExitRecordingHandler {
+    fn new(probe: ExitProbe) -> Self {
+        Self { probe, crash_on: 0 }
+    }
+}
+
+impl CommandHandler for ExitRecordingHandler {
+    fn handle(&mut self, ctx: &CommandContext, command: i32, _payload: &[u8]) -> CommandOutcome {
+        *self
+            .probe
+            .grabbed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&ctx.ring));
+        if command == self.crash_on {
+            CommandOutcome::Crash
+        } else {
+            CommandOutcome::Reply {
+                status: STATUS_OK,
+                payload: Vec::new(),
+            }
+        }
+    }
+
+    fn on_exit(&mut self, _ctx: &CommandContext, exit: ServerExit) {
+        let grabbed = self
+            .probe
+            .grabbed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shutdown = grabbed
+            .as_ref()
+            .map(|ring| {
+                ring.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_shutdown()
+            })
+            .unwrap_or(false);
+        drop(grabbed);
+        *self
+            .probe
+            .ring_shutdown_at_exit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(shutdown);
+        self.probe
+            .exits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(exit);
+    }
+}
+
+fn spawn_until<H: CommandHandler + Send + 'static>(
+    server: Server,
+    handler: H,
+    shutdown: Arc<AtomicBool>,
+) -> mpsc::Receiver<ServerExit> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let exit = server.run_until(handler, &shutdown);
+        let _ = tx.send(exit);
+    });
+    rx
+}
+
+#[test]
+fn test_run_until_pre_set_shutdown_flag_exits_clean() {
+    let paths = test_paths("until-pre");
+    let server = Server::bind(config(&paths)).unwrap_or_else(|e| panic!("bind: {e}"));
+    let probe = ExitProbe::new();
+    let shutdown = Arc::new(AtomicBool::new(true));
+    let rx = spawn_until(
+        server,
+        ExitRecordingHandler::new(probe.clone()),
+        Arc::clone(&shutdown),
+    );
+    assert!(matches!(exit_of(&rx), ServerExit::CleanShutdown));
+    let exits = probe
+        .exits
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(*exits, vec![ServerExit::CleanShutdown]);
+}
+
+#[test]
+fn test_run_until_observes_shutdown_flag_set_during_poll() {
+    let paths = test_paths("until-mid");
+    let server = Server::bind(config(&paths)).unwrap_or_else(|e| panic!("bind: {e}"));
+    let probe = ExitProbe::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let setter = Arc::clone(&shutdown);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        setter.store(true, Ordering::Relaxed);
+    });
+    let rx = spawn_until(
+        server,
+        ExitRecordingHandler::new(probe.clone()),
+        Arc::clone(&shutdown),
+    );
+    assert!(matches!(exit_of(&rx), ServerExit::CleanShutdown));
+    let exits = probe
+        .exits
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(*exits, vec![ServerExit::CleanShutdown]);
+}
+
+#[test]
+fn test_on_exit_runs_once_before_cleanup_on_shutdown() {
+    let paths = test_paths("on-exit-shutdown");
+    let server = Server::bind(config(&paths)).unwrap_or_else(|e| panic!("bind: {e}"));
+    let mut client = connect(&paths.ctrl);
+    let probe = ExitProbe::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let rx = spawn_until(
+        server,
+        ExitRecordingHandler::new(probe.clone()),
+        Arc::clone(&shutdown),
+    );
+
+    send_request(&mut client, CMD_VI_OPEN, &[]);
+    assert_eq!(read_response(&mut client).0, STATUS_OK);
+    send_request(&mut client, CMD_SHUTDOWN, &[]);
+    assert_eq!(read_response(&mut client).0, STATUS_OK);
+    assert!(matches!(exit_of(&rx), ServerExit::CleanShutdown));
+
+    let exits = probe
+        .exits
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(*exits, vec![ServerExit::CleanShutdown]);
+    drop(exits);
+    // The hook ran before cleanup: the ring was still live there...
+    assert_eq!(
+        *probe
+            .ring_shutdown_at_exit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        Some(false)
+    );
+    // ...and cleanup shut it down afterwards.
+    let grabbed = probe
+        .grabbed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ring = grabbed.as_ref().expect("handler grabbed the ring");
+    assert!(
+        ring.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_shutdown()
+    );
+}
+
+#[test]
+fn test_on_exit_sees_crash_kind_and_ring_stays_live() {
+    let paths = test_paths("on-exit-crash");
+    let server = Server::bind(config(&paths)).unwrap_or_else(|e| panic!("bind: {e}"));
+    let mut client = connect(&paths.ctrl);
+    let probe = ExitProbe::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut handler = ExitRecordingHandler::new(probe.clone());
+    handler.crash_on = CMD_VENC_SET_IFRAME;
+    let rx = spawn_until(server, handler, Arc::clone(&shutdown));
+
+    send_request(&mut client, CMD_VENC_SET_IFRAME, &[]);
+    assert!(matches!(exit_of(&rx), ServerExit::Crash));
+
+    let exits = probe
+        .exits
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(*exits, vec![ServerExit::Crash]);
+    drop(exits);
+    // Crash-only policy: the hook saw the ring still live and cleanup did
+    // not mark it shut down.
+    assert_eq!(
+        *probe
+            .ring_shutdown_at_exit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        Some(false)
+    );
+    let grabbed = probe
+        .grabbed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ring = grabbed.as_ref().expect("handler grabbed the ring");
+    assert!(
+        !ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_shutdown()
+    );
 }
