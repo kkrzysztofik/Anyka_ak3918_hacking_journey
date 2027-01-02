@@ -87,6 +87,15 @@ pub fn resolution_payload(width: u32, height: u32) -> Vec<u8> {
     payload
 }
 
+/// Encode little-endian `i32`s as a response payload.
+pub fn i32_payload(values: &[i32]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+    payload
+}
+
 /// Encode a last-error number as 4 little-endian bytes.
 pub fn error_no_payload(number: i32) -> Vec<u8> {
     number.to_le_bytes().to_vec()

@@ -146,12 +146,17 @@ pub(crate) fn open(backend: &mut Backend, payload: &[u8]) -> CommandOutcome {
 
 /// `CMD_VI_CLOSE`: unregister the object, dropping its `Vi` clone.
 ///
-/// C destroys the OSD buffers before closing the VI; OSD arrives in a later
-/// phase and hooks in beside this call.
+/// C destroys the OSD buffers before closing the VI (`osd_shutdown` after a
+/// successful resolve), so the OSD session is dropped while the VI is still
+/// alive; a stale token answers before touching a live OSD, as C does.
 pub(crate) fn close(backend: &mut Backend, payload: &[u8]) -> CommandOutcome {
     let Some(token) = decode::u64_at(payload, 0) else {
         return error_reply();
     };
+    if backend.objects.resolve(token, ObjectKind::Vi).is_err() {
+        return stale_reply();
+    }
+    backend.osd = None;
     match backend.objects.unregister(token, ObjectKind::Vi) {
         Some(_) => {
             if backend.live_vi == Some(token) {

@@ -79,6 +79,12 @@ fn test_response_payloads_exact_bytes() {
         expected.extend_from_slice(&value.to_le_bytes());
     }
     assert_eq!(resolution_payload(1280, 720), expected);
+    // Arbitrary i32 lists encode little-endian, one after another.
+    assert_eq!(
+        i32_payload(&[1, -2]),
+        [1, 0, 0, 0, 0xFE, 0xFF, 0xFF, 0xFF].to_vec()
+    );
+    assert_eq!(i32_payload(&[]), Vec::<u8>::new());
     assert_eq!(error_no_payload(-1), (-1i32).to_le_bytes().to_vec());
     assert_eq!(error_no_payload(0), 0i32.to_le_bytes().to_vec());
     // NUL-terminated, terminator included.

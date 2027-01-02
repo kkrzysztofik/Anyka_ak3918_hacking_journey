@@ -14,14 +14,16 @@ mod tests;
 use std::sync::PoisonError;
 
 use anyka_sdk::isp::SensorCfg;
+use anyka_sdk::osd::Osd;
 use anyka_sdk::sys::ion::IonPool;
 use anyka_sdk::venc::{EncoderSpec, VencService};
 use anyka_sdk::vi::Vi;
 
-use crate::handlers::{decode, venc, vi};
+use crate::handlers::{decode, osd, venc, vi};
 use crate::object::ObjectTable;
 use crate::protocol::{
-    CMD_GET_ERROR_NO, CMD_GET_ERROR_STR, CMD_VENC_CANCEL_STREAM, CMD_VENC_CLOSE, CMD_VENC_OPEN,
+    CMD_GET_ERROR_NO, CMD_GET_ERROR_STR, CMD_OSD_DRAW_STR, CMD_OSD_INIT, CMD_OSD_SET_ENABLE,
+    CMD_OSD_SET_RECT, CMD_OSD_SET_STYLE, CMD_VENC_CANCEL_STREAM, CMD_VENC_CLOSE, CMD_VENC_OPEN,
     CMD_VENC_REQUEST_STREAM, CMD_VENC_SET_CFG_PATH, CMD_VENC_SET_IFRAME, CMD_VENC_SET_RC,
     CMD_VENC_START_PUSH, CMD_VENC_STOP_PUSH, CMD_VI_CAPTURE_OFF, CMD_VI_CAPTURE_ON, CMD_VI_CLOSE,
     CMD_VI_GET_SENSOR_RESOLUTION, CMD_VI_MATCH_SENSOR, CMD_VI_OPEN, CMD_VI_SET_CHANNEL_ATTR,
@@ -70,6 +72,9 @@ pub struct Backend {
     pub(crate) sensor_cfg: Option<SensorCfg>,
     pub(crate) ion_pool: Option<IonPool>,
     pub(crate) live_vi: Option<u64>,
+    /// The optional OSD session, opened by `CMD_OSD_INIT` and dropped by
+    /// `CMD_VI_CLOSE` before the VI handle closes.
+    pub(crate) osd: Option<Osd>,
     /// The live encoder service, started by the first
     /// `CMD_VENC_REQUEST_STREAM` and dropped when its last encoder is
     /// removed.
@@ -99,6 +104,7 @@ impl Backend {
             sensor_cfg: None,
             ion_pool: None,
             live_vi: None,
+            osd: None,
             venc_service: None,
             stream_owners: Vec::new(),
             push: PushManager::new(ctx.ring.clone(), ctx.frames.clone()),
@@ -130,6 +136,11 @@ impl CommandHandler for Backend {
             CMD_VI_CAPTURE_ON => vi::capture(self, payload, command, true),
             CMD_VI_CAPTURE_OFF => vi::capture(self, payload, command, false),
             CMD_VI_SET_FLIP_MIRROR => vi::set_flip_mirror(self, payload),
+            CMD_OSD_INIT => osd::init(self, payload),
+            CMD_OSD_SET_RECT => osd::set_rect(self, payload),
+            CMD_OSD_DRAW_STR => osd::draw_str(self, payload),
+            CMD_OSD_SET_ENABLE => osd::set_enable(self, payload),
+            CMD_OSD_SET_STYLE => osd::set_style(self, payload),
             CMD_VENC_SET_CFG_PATH => venc::set_cfg_path(self, payload),
             CMD_VENC_OPEN => venc::open(self, payload),
             CMD_VENC_CLOSE => venc::close(self, payload),

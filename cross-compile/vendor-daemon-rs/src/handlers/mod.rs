@@ -2,9 +2,10 @@
 //!
 //! [`decode`] holds the pure payload/response codecs; [`vi`] implements the
 //! camera-sensor commands against the [`crate::backend`] object table.
-//! [`venc`] implements the encoder commands. Later phases add OSD, ISP, and
-//! audio handler modules beside these.
+//! [`venc`] implements the encoder commands; [`osd`] implements the overlay
+//! commands. Later phases add ISP and audio handler modules beside these.
 
 pub mod decode;
+pub mod osd;
 pub mod venc;
 pub mod vi;
