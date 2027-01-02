@@ -68,6 +68,7 @@ struct FakeBackendState {
     encodes: Vec<(usize, u32, usize)>,
     request_intra: Vec<usize>,
     reconfigure: Vec<(usize, RcConfig)>,
+    destroyed: Vec<usize>,
     events: Vec<FakeEvent>,
     intra_pending: bool,
     reject_reconfigure: bool,
@@ -172,6 +173,15 @@ impl EncodeBackend for FakeBackend {
         }
         Ok(())
     }
+
+    fn destroy_session(&mut self, session: usize) -> Result<(), VencError> {
+        self.state
+            .lock()
+            .map_err(|_| VencError::LockPoisoned)?
+            .destroyed
+            .push(session);
+        Ok(())
+    }
 }
 
 struct DropCounter {
@@ -193,6 +203,15 @@ impl Drop for DropCounter {
         self.count.fetch_add(1, Ordering::SeqCst);
     }
 }
+
+const TEST_MAIN: Resolution = Resolution {
+    width: 16,
+    height: 8,
+};
+const TEST_SUB: Resolution = Resolution {
+    width: 8,
+    height: 8,
+};
 
 fn spec(channel: VideoChannel, width: u32, height: u32) -> EncoderSpec {
     EncoderSpec {
@@ -309,7 +328,13 @@ fn test_start_rejects_empty_specs_without_starting_capture() {
     };
     let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
     let backend = FakeBackend::new(Arc::clone(&backend_state));
-    let result = VencService::start_with_parts(Box::new(source), Box::new(backend), Vec::new());
+    let result = VencService::start_with_parts(
+        Box::new(source),
+        Box::new(backend),
+        Vec::new(),
+        TEST_MAIN,
+        TEST_SUB,
+    );
     assert!(matches!(result, Err(VencError::NoEncoders)));
     assert_eq!(source_state.lock().expect("source state").starts, 0);
     assert!(
@@ -339,6 +364,8 @@ fn test_start_encodes_main_and_sub_with_zero_copy_input() {
             spec(VideoChannel::Main, 16, 8),
             spec(VideoChannel::Sub, 8, 8),
         ],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     assert_eq!(streams.len(), 2);
@@ -412,6 +439,8 @@ fn test_frame_lease_survives_until_last_encoder_finishes() {
             spec(VideoChannel::Main, 16, 8),
             spec(VideoChannel::Sub, 8, 8),
         ],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
 
@@ -456,6 +485,8 @@ fn test_stop_without_frames_closes_streams_and_stops_source() {
         Box::new(source),
         Box::new(backend),
         vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     assert_eq!(source_state.lock().expect("source state").starts, 1);
@@ -484,6 +515,8 @@ fn test_request_intra_applies_to_next_frame() {
         Box::new(source),
         Box::new(backend),
         vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     streams[0].request_intra().expect("request intra");
@@ -518,6 +551,8 @@ fn test_reconfigure_is_synchronous_and_precedes_next_frame() {
         Box::new(source),
         Box::new(backend),
         vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     let rc = RcConfig {
@@ -561,6 +596,8 @@ fn test_rejected_reconfigure_returns_error_without_stopping_stream() {
         Box::new(source),
         Box::new(backend),
         vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     let result = streams[0].reconfigure(RcConfig::default());
@@ -584,6 +621,7 @@ fn test_input_overflow_keeps_oldest_and_counts_drops() {
         input: VecDeque::new(),
         output: VecDeque::new(),
         dropped_frames: 0,
+        retired: false,
     }]);
     for sequence in 1..=3 {
         shared.dispatch(frame(0x1000, 192, 0x2000, 96, sequence, sequence, None));
@@ -612,6 +650,8 @@ fn test_output_backpressure_skips_full_stream_and_counts_input_drops() {
         Box::new(source),
         Box::new(backend),
         vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     fill_output_queue(&source_tx, &streams[0], &backend_state);
@@ -660,6 +700,8 @@ fn test_fatal_backend_error_reaches_streams_and_stop() {
             spec(VideoChannel::Main, 16, 8),
             spec(VideoChannel::Sub, 8, 8),
         ],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     source_tx
@@ -702,6 +744,8 @@ fn test_drop_service_stops_source_and_closes_streams() {
         Box::new(source),
         Box::new(backend),
         vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     drop(service);
@@ -727,6 +771,8 @@ fn test_reconfigure_succeeds_while_output_queue_is_full() {
         Box::new(source),
         Box::new(backend),
         vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     fill_output_queue(&source_tx, &streams[0], &backend_state);
@@ -786,6 +832,8 @@ fn test_capture_error_reaches_streams_and_stop() {
             spec(VideoChannel::Main, 16, 8),
             spec(VideoChannel::Sub, 8, 8),
         ],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     for stream in &streams {
@@ -816,6 +864,8 @@ fn test_worker_panic_marks_service_fatal() {
         Box::new(source),
         Box::new(backend),
         vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     source_tx
@@ -847,6 +897,8 @@ fn test_capture_panic_marks_service_fatal() {
         Box::new(source),
         Box::new(backend),
         vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     assert!(matches!(
@@ -874,6 +926,8 @@ fn test_buffer_full_retries_same_frame_until_it_fits() {
         Box::new(source),
         Box::new(backend),
         vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     backend_state
@@ -909,6 +963,8 @@ fn test_buffer_full_retry_limit_drops_frame_and_continues() {
         Box::new(source),
         Box::new(backend),
         vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     backend_state
@@ -952,6 +1008,8 @@ fn test_controls_and_recv_after_stop_return_stream_closed() {
         Box::new(source),
         Box::new(backend),
         vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     service.stop().expect("stop service");
@@ -1047,6 +1105,8 @@ fn test_full_output_does_not_stall_other_stream_or_controls() {
             spec(VideoChannel::Main, 16, 8),
             spec(VideoChannel::Sub, 8, 8),
         ],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     for sequence in 1..=4 {
@@ -1126,6 +1186,8 @@ fn test_reconfigure_timeout_returns_timeout_and_worker_stays_alive() {
         Box::new(source),
         Box::new(backend),
         vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     let timeout = Duration::from_millis(20);
@@ -1163,6 +1225,8 @@ fn test_fatal_error_leaves_already_encoded_frames_drainable() {
         Box::new(source),
         Box::new(backend),
         vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     source_tx
@@ -1221,6 +1285,8 @@ fn test_filling_output_queue_clears_queued_input_and_counts_drops() {
         Box::new(source),
         Box::new(backend),
         vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     for sequence in 1..=3 {
@@ -1290,6 +1356,8 @@ fn test_full_output_releases_leases_so_three_streams_continue_with_four_slots() 
             spec(VideoChannel::Sub, 8, 8),
             spec(VideoChannel::Main, 16, 8),
         ],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     let live = Arc::new(AtomicUsize::new(0));
@@ -1361,6 +1429,8 @@ fn test_streams_stalling_at_different_times_release_leases_and_keep_healthy_stre
             spec(VideoChannel::Sub, 8, 8),
             spec(VideoChannel::Main, 16, 8),
         ],
+        TEST_MAIN,
+        TEST_SUB,
     )
     .expect("start service");
     let live = Arc::new(AtomicUsize::new(0));
@@ -1447,4 +1517,313 @@ fn test_streams_stalling_at_different_times_release_leases_and_keep_healthy_stre
     service.stop().expect("stop service");
     drop(source_tx);
     wait_until(|| live.load(Ordering::SeqCst) == 0);
+}
+
+#[test]
+fn test_shared_start_never_toggles_capture() {
+    let (source_tx, source_rx) = mpsc::channel();
+    let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
+    let source = FakeSource {
+        state: Arc::clone(&source_state),
+        frames: source_rx,
+    };
+    let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
+    let backend = FakeBackend::new(Arc::clone(&backend_state));
+    let (mut service, streams) = VencService::start_shared_with_parts(
+        Box::new(source),
+        Box::new(backend),
+        vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
+    )
+    .expect("start shared service");
+    assert_eq!(source_state.lock().expect("source state").starts, 0);
+    source_tx
+        .send(frame(0x1000, 192, 0x2000, 96, 1, 1, None))
+        .expect("send frame");
+    let frame = streams[0]
+        .recv_timeout(Duration::from_secs(1))
+        .expect("shared stream encodes");
+    assert_eq!(frame.sequence(), 1);
+    service.stop().expect("stop service");
+    assert_eq!(source_state.lock().expect("source state").stops, 0);
+    drop(source_tx);
+}
+
+#[test]
+fn test_add_encoder_appends_stream_and_encodes() {
+    let (source_tx, source_rx) = mpsc::channel();
+    let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
+    let source = FakeSource {
+        state: Arc::clone(&source_state),
+        frames: source_rx,
+    };
+    let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
+    let backend = FakeBackend::new(Arc::clone(&backend_state));
+    let (mut service, mut streams) = VencService::start_with_parts(
+        Box::new(source),
+        Box::new(backend),
+        vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
+    )
+    .expect("start service");
+    let added = service
+        .add_encoder(spec(VideoChannel::Sub, 8, 8))
+        .expect("add sub encoder");
+    assert_eq!(added.id().index(), 1);
+    streams.push(added);
+    source_tx
+        .send(frame(0x1000, 192, 0x2000, 96, 1, 1, None))
+        .expect("send frame");
+    let main_frame = streams[0]
+        .recv_timeout(Duration::from_secs(1))
+        .expect("main stream frame");
+    assert_eq!(main_frame.sequence(), 1);
+    let sub_frame = streams[1]
+        .recv_timeout(Duration::from_secs(1))
+        .expect("added stream frame");
+    assert_eq!(sub_frame.sequence(), 1);
+    assert_eq!(
+        backend_state.lock().expect("backend state").input_sizes,
+        vec![192, 96]
+    );
+    assert!(
+        backend_state
+            .lock()
+            .expect("backend state")
+            .encodes
+            .iter()
+            .any(|(session, _, _)| *session == 1)
+    );
+    service.stop().expect("stop service");
+    drop(source_tx);
+}
+
+#[test]
+fn test_add_encoder_rejects_geometry_mismatch() {
+    let (source_tx, source_rx) = mpsc::channel();
+    let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
+    let source = FakeSource {
+        state: Arc::clone(&source_state),
+        frames: source_rx,
+    };
+    let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
+    let backend = FakeBackend::new(Arc::clone(&backend_state));
+    let (mut service, _streams) = VencService::start_with_parts(
+        Box::new(source),
+        Box::new(backend),
+        vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
+    )
+    .expect("start service");
+    let result = service.add_encoder(spec(VideoChannel::Main, 32, 8));
+    assert!(matches!(result, Err(VencError::ChannelMismatch { .. })));
+    assert_eq!(
+        backend_state.lock().expect("backend state").input_sizes,
+        vec![192]
+    );
+    service.stop().expect("stop service");
+    drop(source_tx);
+}
+
+#[test]
+fn test_remove_encoder_closes_handles_and_frees_session() {
+    let (source_tx, source_rx) = mpsc::channel();
+    let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
+    let source = FakeSource {
+        state: Arc::clone(&source_state),
+        frames: source_rx,
+    };
+    let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
+    let backend = FakeBackend::new(Arc::clone(&backend_state));
+    let (mut service, streams) = VencService::start_with_parts(
+        Box::new(source),
+        Box::new(backend),
+        vec![
+            spec(VideoChannel::Main, 16, 8),
+            spec(VideoChannel::Sub, 8, 8),
+        ],
+        TEST_MAIN,
+        TEST_SUB,
+    )
+    .expect("start service");
+    service
+        .remove_encoder(streams[0].id())
+        .expect("remove main encoder");
+    assert_eq!(
+        backend_state.lock().expect("backend state").destroyed,
+        vec![0]
+    );
+    assert!(matches!(
+        streams[0].recv_timeout(Duration::from_millis(10)),
+        Err(VencError::StreamClosed)
+    ));
+    assert!(matches!(
+        streams[0].try_recv(),
+        Err(VencError::StreamClosed)
+    ));
+    assert!(matches!(
+        streams[0].request_intra(),
+        Err(VencError::StreamClosed)
+    ));
+    assert!(matches!(
+        streams[0].reconfigure(RcConfig::default()),
+        Err(VencError::StreamClosed)
+    ));
+    assert_eq!(streams[0].dropped_frames(), 0);
+    source_tx
+        .send(frame(0x1000, 192, 0x2000, 96, 1, 1, None))
+        .expect("send frame");
+    let frame = streams[1]
+        .recv_timeout(Duration::from_secs(1))
+        .expect("remaining stream keeps encoding");
+    assert_eq!(frame.sequence(), 1);
+    assert!(matches!(
+        service.remove_encoder(streams[0].id()),
+        Err(VencError::UnknownEncoder(_))
+    ));
+    service.stop().expect("stop service");
+    drop(source_tx);
+}
+
+#[test]
+fn test_removed_stream_position_is_not_reused() {
+    let (source_tx, source_rx) = mpsc::channel();
+    let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
+    let source = FakeSource {
+        state: Arc::clone(&source_state),
+        frames: source_rx,
+    };
+    let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
+    let backend = FakeBackend::new(Arc::clone(&backend_state));
+    let (mut service, streams) = VencService::start_with_parts(
+        Box::new(source),
+        Box::new(backend),
+        vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
+    )
+    .expect("start service");
+    service
+        .remove_encoder(streams[0].id())
+        .expect("remove encoder");
+    let added = service
+        .add_encoder(spec(VideoChannel::Main, 16, 8))
+        .expect("add encoder after removal");
+    assert_eq!(added.id().index(), 1);
+    assert!(matches!(
+        streams[0].recv_timeout(Duration::from_millis(10)),
+        Err(VencError::StreamClosed)
+    ));
+    service.stop().expect("stop service");
+    drop(source_tx);
+}
+
+#[test]
+fn test_add_encoder_rejected_after_stop() {
+    let (source_tx, source_rx) = mpsc::channel();
+    let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
+    let source = FakeSource {
+        state: Arc::clone(&source_state),
+        frames: source_rx,
+    };
+    let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
+    let backend = FakeBackend::new(Arc::clone(&backend_state));
+    let (mut service, _streams) = VencService::start_with_parts(
+        Box::new(source),
+        Box::new(backend),
+        vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
+    )
+    .expect("start service");
+    service.stop().expect("stop service");
+    let result = service.add_encoder(spec(VideoChannel::Main, 16, 8));
+    assert!(matches!(result, Err(VencError::StreamClosed)));
+    drop(source_tx);
+}
+
+#[test]
+fn test_detach_returns_without_joining_workers() {
+    let (source_tx, source_rx) = mpsc::channel();
+    let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
+    let source = FakeSource {
+        state: Arc::clone(&source_state),
+        frames: source_rx,
+    };
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::channel();
+    let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
+    let backend = FakeBackend {
+        state: Arc::clone(&backend_state),
+        gate: Some(EncodeGate {
+            entered: entered_tx,
+            release: release_rx,
+        }),
+        reconfigure_gate: None,
+    };
+    let (service, streams) = VencService::start_with_parts(
+        Box::new(source),
+        Box::new(backend),
+        vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
+    )
+    .expect("start service");
+    source_tx
+        .send(frame(0x1000, 192, 0x2000, 96, 1, 1, None))
+        .expect("send frame");
+    assert_eq!(
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("encode entered"),
+        0
+    );
+    // The encode worker is blocked inside encode_frame; detach must not
+    // wait for it to finish.
+    let started = Instant::now();
+    service.detach();
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "detach blocked on workers"
+    );
+    release_tx.send(0).expect("release encode");
+    assert!(matches!(
+        streams[0].recv_timeout(Duration::from_secs(2)),
+        Err(VencError::StreamClosed)
+    ));
+    drop(source_tx);
+}
+
+#[test]
+fn test_remove_encoder_rejected_after_stop() {
+    let (source_tx, source_rx) = mpsc::channel();
+    let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
+    let source = FakeSource {
+        state: Arc::clone(&source_state),
+        frames: source_rx,
+    };
+    let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
+    let backend = FakeBackend::new(Arc::clone(&backend_state));
+    let (mut service, streams) = VencService::start_with_parts(
+        Box::new(source),
+        Box::new(backend),
+        vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
+    )
+    .expect("start service");
+    service.stop().expect("stop service");
+    let result = service.remove_encoder(streams[0].id());
+    assert!(matches!(result, Err(VencError::StreamClosed)));
+    assert!(
+        backend_state
+            .lock()
+            .expect("backend state")
+            .destroyed
+            .is_empty()
+    );
+    drop(source_tx);
 }
