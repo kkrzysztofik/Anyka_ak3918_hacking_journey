@@ -1,7 +1,7 @@
 # Anyka SDK Audio Input, Output, and AAC — Design
 
 **Date:** 2027-01-02
-**Status:** Proposed (awaiting operator approval)
+**Status:** Approved
 **Parent plan:** [2026-12-31-anyka-sdk-rust.md](2026-12-31-anyka-sdk-rust.md) (Phase 5)
 **Parent design:** [2026-12-31-anyka-sdk-rust-design.md](2026-12-31-anyka-sdk-rust-design.md)
 
