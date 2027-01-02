@@ -135,7 +135,7 @@ impl EncodeBackend for FakeBackend {
             && let Some(gate) = self.create_gate.as_mut()
         {
             let _ = gate.entered.send(slot);
-            let _ = gate.release.recv_timeout(Duration::from_secs(3));
+            let _ = gate.release.recv();
         }
         Ok(input_bytes)
     }
@@ -501,6 +501,53 @@ fn test_frame_lease_survives_until_last_encoder_finishes() {
     wait_for_counter(&dropped, 1);
     service.stop().expect("stop service");
     drop(source_tx);
+}
+
+/// A source that returns immediately with no frame, like shared-mode capture
+/// while VI capture is off. The worker must pace these idle polls itself.
+struct ImmediateIdleSource {
+    polls: Arc<AtomicUsize>,
+}
+
+impl FrameSource for ImmediateIdleSource {
+    fn start(&mut self) -> Result<(), VencError> {
+        Ok(())
+    }
+
+    fn next_frame(&mut self, _timeout: Duration) -> Result<Option<SourceFrame>, VencError> {
+        self.polls.fetch_add(1, Ordering::SeqCst);
+        Ok(None)
+    }
+
+    fn stop(&mut self) -> Result<(), VencError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn test_shared_capture_idle_poll_is_paced() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let source = ImmediateIdleSource {
+        polls: Arc::clone(&polls),
+    };
+    let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
+    let backend = FakeBackend::new(Arc::clone(&backend_state));
+    let (mut service, _streams) = VencService::start_shared_with_parts(
+        Box::new(source),
+        Box::new(backend),
+        vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
+    )
+    .expect("start shared service");
+    thread::sleep(Duration::from_millis(150));
+    let count = polls.load(Ordering::SeqCst);
+    service.stop().expect("stop service");
+    assert!(count >= 1, "capture worker must poll at least once");
+    assert!(
+        count <= 5,
+        "idle polling must be paced by the poll timeout, got {count} polls in 150ms"
+    );
 }
 
 #[test]
@@ -1647,7 +1694,7 @@ fn test_add_encoder_timeout_keeps_session_slots_aligned() {
         frames: source_rx,
     };
     let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
-    let (entered_tx, _entered_rx) = mpsc::sync_channel(1);
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
     let (release_tx, release_rx) = mpsc::sync_channel(1);
     let mut backend = FakeBackend::new(Arc::clone(&backend_state));
     backend.create_gate = Some(EncodeGate {
@@ -1663,11 +1710,31 @@ fn test_add_encoder_timeout_keeps_session_slots_aligned() {
         TEST_SUB,
     )
     .expect("start service");
-    assert!(matches!(
-        service.add_encoder(spec(VideoChannel::Sub, 8, 8)),
-        Err(VencError::Timeout(_))
-    ));
-    release_tx.send(0).expect("release blocked create");
+    let (add_tx, add_rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let add_service = &mut service;
+        let add_thread = scope.spawn(move || {
+            let result = add_service.add_encoder(spec(VideoChannel::Sub, 8, 8));
+            let _ = add_tx.send(matches!(result, Err(VencError::Timeout(_))));
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("blocked create entered");
+        let timed_out = match add_rx.recv_timeout(Duration::from_secs(4)) {
+            Ok(timed_out) => timed_out,
+            Err(error) => {
+                let _ = release_tx.send(0);
+                add_thread.join().expect("add thread join");
+                panic!("add_encoder did not return while create was blocked: {error}");
+            }
+        };
+        assert!(
+            timed_out,
+            "add_encoder must time out while create is blocked"
+        );
+        release_tx.send(0).expect("release blocked create");
+        add_thread.join().expect("add thread join");
+    });
     let added = service
         .add_encoder(spec(VideoChannel::Sub, 8, 8))
         .expect("second add after timeout");

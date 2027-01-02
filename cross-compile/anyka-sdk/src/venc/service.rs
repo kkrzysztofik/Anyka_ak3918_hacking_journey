@@ -427,21 +427,45 @@ struct Job {
     frame: SourceFrame,
 }
 
-fn process_controls(backend: &mut dyn EncodeBackend, state: &mut ServiceState) {
-    while let Some(control) = state.controls.pop_front() {
-        match control {
-            ControlMessage::RequestIntra { stream } => backend.request_intra(stream),
-            ControlMessage::Reconfigure { stream, rc, reply } => {
-                let result = backend.reconfigure(stream, rc);
-                let _ = reply.send(result);
-            }
-            ControlMessage::AddEncoder { slot, spec, reply } => {
-                let _ = reply.send(backend.create_session(slot, &spec));
-            }
-            ControlMessage::RemoveEncoder { stream, reply } => {
-                let _ = reply.send(backend.destroy_session(stream));
-            }
+/// A control request dequeued under the state lock but executed without it.
+///
+/// Backend operations can block (session creation in particular); holding the
+/// state lock across them stalls `add_encoder`'s timeout cleanup and shutdown.
+fn process_control(backend: &mut dyn EncodeBackend, control: ControlMessage) {
+    match control {
+        ControlMessage::RequestIntra { stream } => backend.request_intra(stream),
+        ControlMessage::Reconfigure { stream, rc, reply } => {
+            let result = backend.reconfigure(stream, rc);
+            let _ = reply.send(result);
         }
+        ControlMessage::AddEncoder { slot, spec, reply } => {
+            let _ = reply.send(backend.create_session(slot, &spec));
+        }
+        ControlMessage::RemoveEncoder { stream, reply } => {
+            let _ = reply.send(backend.destroy_session(stream));
+        }
+    }
+}
+
+enum NextWork {
+    Control(ControlMessage),
+    Job(Job),
+    Shutdown,
+}
+
+fn next_work(shared: &ServiceShared) -> Result<NextWork, VencError> {
+    let mut state = shared.lock()?;
+    loop {
+        if state.shutdown {
+            return Ok(NextWork::Shutdown);
+        }
+        if let Some(control) = state.controls.pop_front() {
+            return Ok(NextWork::Control(control));
+        }
+        if let Some(job) = next_job(&mut state) {
+            return Ok(NextWork::Job(job));
+        }
+        state = shared.cv.wait(state).map_err(|_| VencError::LockPoisoned)?;
     }
 }
 
@@ -514,9 +538,16 @@ fn capture_worker_inner(mut source: Box<dyn FrameSource>, shared: &ServiceShared
         if shared.is_shutdown() {
             break;
         }
+        let poll_started = Instant::now();
         match source.next_frame(CAPTURE_POLL_TIMEOUT) {
             Ok(Some(frame)) => shared.dispatch(frame),
-            Ok(None) => {}
+            Ok(None) => {
+                // A source may return immediately when capture is inactive;
+                // finish the poll interval so the worker does not busy-spin.
+                if let Some(remaining) = CAPTURE_POLL_TIMEOUT.checked_sub(poll_started.elapsed()) {
+                    std::thread::sleep(remaining);
+                }
+            }
             Err(error) => {
                 shared.fail(&error);
                 result = Err(error);
@@ -542,18 +573,13 @@ fn encode_worker_inner(
     shared: &ServiceShared,
 ) -> Result<(), VencError> {
     loop {
-        let job = {
-            let mut state = shared.lock()?;
-            loop {
-                if state.shutdown {
-                    return Ok(());
-                }
-                process_controls(backend, &mut state);
-                if let Some(job) = next_job(&mut state) {
-                    break job;
-                }
-                state = shared.cv.wait(state).map_err(|_| VencError::LockPoisoned)?;
+        let job = match next_work(shared)? {
+            NextWork::Shutdown => return Ok(()),
+            NextWork::Control(control) => {
+                process_control(backend, control);
+                continue;
             }
+            NextWork::Job(job) => job,
         };
 
         let Job {

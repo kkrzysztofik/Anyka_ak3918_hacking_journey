@@ -45,6 +45,7 @@ pub enum IspEffect {
 }
 
 // Vendor ISP module ids this module needs by name (isp_basic.c enum).
+const MODULE_BB: u16 = 0;
 const MODULE_WDR: u16 = 10;
 const MODULE_SHARP: u16 = 11;
 const MODULE_EXP: u16 = 20;
@@ -205,8 +206,9 @@ fn set_hue(
         i64::from(value)
     };
     attr.uv_b = (default_val + tmp) as i16;
+    write_attr(port, AK_ISP_SET_YUV_EFFECT, &attr, "AK_ISP_SET_YUV_EFFECT")?;
     effects.hue = tmp as i32;
-    write_attr(port, AK_ISP_SET_YUV_EFFECT, &attr, "AK_ISP_SET_YUV_EFFECT")
+    Ok(())
 }
 
 /// Vendor `set_saturation`: same shape as hue but the lower clamp is 0.
@@ -226,8 +228,9 @@ fn set_saturation(
         i64::from(value)
     };
     attr.uv_a = (default_val + tmp) as i16;
+    write_attr(port, AK_ISP_SET_YUV_EFFECT, &attr, "AK_ISP_SET_YUV_EFFECT")?;
     effects.saturation = tmp as i32;
-    write_attr(port, AK_ISP_SET_YUV_EFFECT, &attr, "AK_ISP_SET_YUV_EFFECT")
+    Ok(())
 }
 
 /// Vendor `set_brightness`: rotate the AE target luminance, clamping to
@@ -247,8 +250,9 @@ fn set_brightness(
         i64::from(value)
     };
     attr.target_lumiance = (default_val + tmp) as u32;
+    write_attr(port, AK_ISP_SET_AE, &attr, "AK_ISP_SET_AE")?;
     effects.brightness = tmp as i32;
-    write_attr(port, AK_ISP_SET_AE, &attr, "AK_ISP_SET_AE")
+    Ok(())
 }
 
 /// Vendor `set_contrast`: rotate y_a and re-derive y_b whenever the y_b
@@ -279,8 +283,9 @@ fn set_contrast(
     // casts reproduce that faithfully.
     attr.y_a = (default_val + tmp) as u16;
     attr.y_b = (default_y_b - tmp * 2) as i16;
+    write_attr(port, AK_ISP_SET_YUV_EFFECT, &attr, "AK_ISP_SET_YUV_EFFECT")?;
     effects.contrast = tmp as i32;
-    write_attr(port, AK_ISP_SET_YUV_EFFECT, &attr, "AK_ISP_SET_YUV_EFFECT")
+    Ok(())
 }
 
 /// Scales one 256-entry i16 LUT region by `coeff >> 10`, clamped to
@@ -474,6 +479,7 @@ pub(crate) fn switch_mode(
         if module_id == MODULE_MISC {
             continue;
         }
+        let mut blc_written = false;
         for write in summary.writes {
             let begin = usize::from(write.offset);
             let payload = normalized
@@ -484,6 +490,15 @@ pub(crate) fn switch_mode(
                 })?;
             port.write_module(write.command, payload)
                 .map_err(|source| ioctl_err("ISP module write (day/night switch)", source))?;
+            if module_id == MODULE_BB {
+                blc_written = true;
+            }
+        }
+        if blc_written {
+            // The target profile's BLC module replaced the hardware baseline;
+            // the cached day profile/manual flag no longer describe it.
+            state.blc_manual = false;
+            state.blc_profile = None;
         }
     }
     // Save the offsets, zero them, then re-apply the five effects the vendor

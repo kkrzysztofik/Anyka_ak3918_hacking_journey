@@ -214,9 +214,10 @@ fn exercise(vi: &mut Vi, cycle: u32, state: &mut CycleState) -> Result<String, S
         .map_err(|error| format!("flip/mirror restore failed: {error}"))?;
 
     // Day/night: switch to night; cleanup restores day on every path.
+    // Mark the attempt before the call so a partial switch is rolled back.
+    state.night_active = true;
     vi.set_day_night_mode(true)
         .map_err(|error| format!("day/night night switch failed: {error}"))?;
-    state.night_active = true;
     vi.get_frame(Duration::from_secs(2))
         .map_err(|error| format!("night-mode frame failed: {error}"))?;
     println!("cycle {cycle}: day/night: night captured, one frame ok; day restore by cleanup");

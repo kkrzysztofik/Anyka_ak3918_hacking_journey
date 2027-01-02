@@ -248,6 +248,86 @@ fn test_set_saturation_uses_zero_lower_bound() {
 }
 
 #[test]
+fn test_failed_hue_write_keeps_offset_for_retry() {
+    let mut state = ControlState::new();
+    let mut port = FakeControlPort::default();
+    port.reads
+        .insert(AK_ISP_GET_YUV_EFFECT, effect_buffer(0, 200));
+    port.fail_write = Some(AK_ISP_SET_YUV_EFFECT);
+    assert!(matches!(
+        set_effect(&mut state, &mut port, IspEffect::Hue, 10),
+        Err(IspError::Ioctl {
+            operation: "AK_ISP_SET_YUV_EFFECT",
+            ..
+        })
+    ));
+    assert_eq!(
+        state.effects.hue, 0,
+        "failed write must not commit the offset"
+    );
+    port.fail_write = None;
+    set_effect(&mut state, &mut port, IspEffect::Hue, 10).expect("hue retry");
+    assert_eq!(state.effects.hue, 10);
+    let written = port.last_write(AK_ISP_SET_YUV_EFFECT).expect("hue write");
+    assert_eq!(i16_at(written, 6), 210);
+}
+
+#[test]
+fn test_failed_saturation_write_keeps_offset_for_retry() {
+    let mut state = ControlState::new();
+    let mut port = FakeControlPort::default();
+    port.reads
+        .insert(AK_ISP_GET_YUV_EFFECT, effect_buffer(10, 0));
+    port.fail_write = Some(AK_ISP_SET_YUV_EFFECT);
+    assert!(set_effect(&mut state, &mut port, IspEffect::Saturation, -10).is_err());
+    assert_eq!(state.effects.saturation, 0);
+    port.fail_write = None;
+    set_effect(&mut state, &mut port, IspEffect::Saturation, -10).expect("saturation retry");
+    assert_eq!(state.effects.saturation, -10);
+    let written = port
+        .last_write(AK_ISP_SET_YUV_EFFECT)
+        .expect("saturation write");
+    assert_eq!(i16_at(written, 4), 0);
+}
+
+#[test]
+fn test_failed_brightness_write_keeps_offset_for_retry() {
+    let mut state = ControlState::new();
+    let mut port = FakeControlPort::default();
+    port.reads.insert(AK_ISP_GET_AE, ae_buffer(40, 1200, 0));
+    port.fail_write = Some(AK_ISP_SET_AE);
+    assert!(set_effect(&mut state, &mut port, IspEffect::Brightness, 10).is_err());
+    assert_eq!(state.effects.brightness, 0);
+    port.fail_write = None;
+    set_effect(&mut state, &mut port, IspEffect::Brightness, 10).expect("brightness retry");
+    assert_eq!(state.effects.brightness, 10);
+    let written = port.last_write(AK_ISP_SET_AE).expect("ae write");
+    assert_eq!(
+        u32::from_le_bytes(written[40..44].try_into().expect("4 bytes")),
+        50
+    );
+}
+
+#[test]
+fn test_failed_contrast_write_keeps_offset_for_retry() {
+    let mut state = ControlState::new();
+    let mut port = FakeControlPort::default();
+    port.reads
+        .insert(AK_ISP_GET_YUV_EFFECT, effect_buffer(0, 0));
+    port.fail_write = Some(AK_ISP_SET_YUV_EFFECT);
+    assert!(set_effect(&mut state, &mut port, IspEffect::Contrast, 10).is_err());
+    assert_eq!(state.effects.contrast, 0);
+    port.fail_write = None;
+    set_effect(&mut state, &mut port, IspEffect::Contrast, 10).expect("contrast retry");
+    assert_eq!(state.effects.contrast, 10);
+    let written = port
+        .last_write(AK_ISP_SET_YUV_EFFECT)
+        .expect("contrast write");
+    assert_eq!(i16_at(written, 0), 210);
+    assert_eq!(i16_at(written, 2), -20);
+}
+
+#[test]
 fn test_set_brightness_read_modify_write() {
     let mut state = ControlState::new();
     let mut port = FakeControlPort::default();
@@ -650,6 +730,53 @@ fn test_set_power_hz_rejects_other_frequencies() {
     }
     assert!(port.read_log.is_empty());
     assert!(port.writes.is_empty());
+}
+
+#[test]
+fn test_switch_mode_invalidates_cached_blc_profile() {
+    let cfg = mode_cfg(0xAA, 0x11);
+    let mut state = ControlState::new();
+    state.blc_manual = true;
+    state.blc_profile = Some(IspBlcAttr {
+        blc_mode: 1,
+        m_blc: IspBlc {
+            bl_r_offset: 13,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let night_profile = IspBlcAttr {
+        blc_mode: 1,
+        m_blc: IspBlc {
+            bl_r_offset: 21,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut port = FakeControlPort::default();
+    port.reads
+        .insert(AK_ISP_GET_YUV_EFFECT, effect_buffer(0, 0));
+    port.reads.insert(AK_ISP_GET_AE, ae_buffer(0, 0, 0));
+    port.reads
+        .insert(AK_ISP_GET_SHARP, vec![0u8; SHARP_ATTR_SIZE]);
+    port.reads
+        .insert(AK_ISP_GET_FRAME_RATE, valid_frame_rate(10));
+    port.reads
+        .insert(AK_ISP_VP_GET_BLC, attr_to_bytes(&night_profile));
+    switch_mode(&mut state, &mut port, &cfg, true).expect("switch to night");
+    assert!(!state.blc_manual);
+    assert!(state.blc_profile.is_none());
+    let writes_before = port.writes_for(AK_ISP_VP_SET_BLC).len();
+    set_blc(&mut state, &mut port, 0).expect("blc 0");
+    assert_eq!(
+        state.blc_profile.as_ref().expect("night profile"),
+        &night_profile
+    );
+    assert_eq!(
+        port.writes_for(AK_ISP_VP_SET_BLC).len(),
+        writes_before,
+        "level 0 must reuse the newly cached profile without writing"
+    );
 }
 
 #[test]
