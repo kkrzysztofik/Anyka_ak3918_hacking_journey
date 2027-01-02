@@ -245,10 +245,10 @@ integration tests against a fake handler backend.
 Implemented on 2027-01-02 on branch `feat/vendor-daemon-rs` (base `4bb719ee`).
 Code commits: `682a928a` (protocol), `bebf97af` (ring), `32135e27` (objects),
 `12a224fd` (push clocks), `3d45747f` (server), parent fixes `796bc094`, and
-Claude-review fixes `c52e8341`. Docs: `ba9ed44c` (plan), `3d281f67` (approval),
-and this outcome update.
+Claude-review fixes `c52e8341`, and bot-review fixes `d37fb8e6`. Docs:
+`ba9ed44c` (plan), `3d281f67` (approval), and this outcome update.
 
-Host validation at `c52e8341`: 64 `vendor-daemon-rs` tests pass, the merged
+Host validation at `d37fb8e6`: 67 `vendor-daemon-rs` tests pass, the merged
 `anyka-sdk` baseline is 262 passing, `fmt --check`, clippy
 `--all-targets -D warnings`, rustdoc `-D warnings`, and the ARM release library
 build all pass. Server tests passed 10 consecutive runs. No binary, SDK
@@ -260,16 +260,18 @@ gate.
 - `protocol`: all command ids, lifecycle/known classification, little-endian
   request/response framing, 20-byte frame notifications, status/socket constants.
 - `ring`: 64-byte header + 8 x 256 KiB slots, fresh `/dev/urandom` epoch,
-  atomic shared fields (state, sequences, flags, counters), volatile slot
-  metadata, CAS-based P/Pi eviction with a relative `read_seq` advance, reset,
-  shutdown, unlink-on-drop, and `Ring::leak` for a future wedged-worker exit.
+  no-truncate restart sizing, low-bit-mixed fallback epoch, atomic shared
+  fields (state, sequences, flags, counters), volatile slot metadata, CAS-based
+  P/Pi eviction with a relative `read_seq` advance, reset, shutdown,
+  unlink-on-drop, and `Ring::leak` for a future wedged-worker exit.
 - `object`: 64-slot token table with kind, epoch low-16, live-slot, stored-kind,
   and generation validation; generation bumps on every allocation.
 - `push`: video/audio timestamp normalization and stream mapping, including the
   C `test_push_slots` expectations.
 - `server`/`sys`: three listeners with backlog 4, poll loop, control-client
   lifecycle, combined `MAX_CLIENTS`, core replies for HELLO/SHUTDOWN/VPSS and
-  reserved VENC commands, frame notification channels, and bounded host tests.
+  reserved VENC commands, listener-owned socket cleanup, frame-channel close
+  during cleanup, and bounded host tests.
 
 ### Deviations and decisions
 
@@ -293,6 +295,8 @@ gate.
   cleanup and use `Ring::leak` for a wedged worker.
 - `sys::unix_listener` uses a small libc wrapper to preserve the C backlog of 4;
   the unsafe boundary stays confined to `ring` and `sys`.
+- `Ring::leak` is implemented with a `cleanup_on_drop` flag rather than
+  `mem::forget`, so the intentional skip is explicit and analyser-clean.
 
 ### Remaining for 6b/6c
 
