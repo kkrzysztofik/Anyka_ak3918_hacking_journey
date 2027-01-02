@@ -1,0 +1,9 @@
+[package]
+name = "vendor-daemon-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Hardware-independent core of the Anyka vendor daemon (Phase 6a)"
+
+[dependencies]
+libc = "0.2"
+thiserror = "2.0"
