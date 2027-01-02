@@ -6,3 +6,4 @@
 //! daemon remains the production daemon; this crate is host-tested only.
 
 pub mod protocol;
+pub mod ring;
