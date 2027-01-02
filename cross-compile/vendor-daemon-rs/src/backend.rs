@@ -280,6 +280,12 @@ impl CommandHandler for Backend {
             // keeps writing through the ring mapping, so exit hard instead
             // of letting ring Drop unmap under it.
             ServerExit::CleanShutdown => {
+                // Keep the owning VI capture stream active while dropping the OSD
+                // session: `Osd::drop` sends ISP disable user-parameters that can
+                // block in the driver once capture has stopped. The backend's
+                // field order would otherwise drop `objects` (and the last `Vi`)
+                // before `osd`; `CMD_VI_CLOSE` already takes the same order.
+                self.osd = None;
                 if let Err(err) = self.push.stop_all() {
                     crate::logging::init().error(&format!("push worker stop failed: {err}"));
                 }
