@@ -113,7 +113,8 @@ impl Font {
 
 pub struct Osd { /* private */ }
 impl Osd {
-    pub fn open(pool: IonPool, font: Font, main: Resolution, sub: Resolution)
+    pub fn open(pool: IonPool, font: Font, main: Resolution, sub: Resolution,
+        vi: &Vi)
         -> Result<Self, OsdError>;
     pub fn channel_dims(&self, channel: OsdChannel) -> Result<Resolution, OsdError>;
     pub fn set_style(&mut self, style: OsdStyle) -> Result<(), OsdError>;
@@ -142,8 +143,10 @@ impl IspDevice {
 
 ## Behaviour
 
-- `Osd::open` stores the video resolutions, opens one `IspDevice`, sends the
-  default colour table, and initialises style. It does not allocate canvases.
+- `Osd::open` stores the video resolutions, clones the VI session's shared
+  `/dev/isp_char` handle, sends the default colour table, and initialises
+  style. It does not allocate canvases. OSD and VI therefore use the same open
+  file description, as the vendor path does.
 - `channel_dims` returns `(min(video_width, 1024), video_height)` for main and
   `(min(video_width, 640), video_height)` for sub. These are the maximum canvas
   dimensions and match `ak_osd_get_max_rect`.
@@ -153,6 +156,8 @@ impl IspDevice {
   If the dimensions changed, allocate the new bitmap (`width*height/2`) and DMA
   ping-pong buffer (`width*height`) from the pool, then send the channel's MEM
   attr; on success replace the old buffers, otherwise keep the old state.
+  The new bitmap is zeroed before it is published, matching the vendor
+  `request_osd_mem`.
   If dimensions are unchanged, only update x/y (no allocation or MEM ioctl).
 - `draw_str` requires a configured canvas, 1..=128 ASCII glyphs (`< 0x80`),
   `x >= 0`, `x < canvas_width`, and `y + glyph_height <= canvas_height`. It
@@ -169,7 +174,10 @@ impl IspDevice {
 - `set_style` validates palette indices 0..=15 and alpha 1..=100 and stores the
   style. Like the vendor API, existing canvas pixels keep their old indices;
   the next draw or enable uses the new style/alpha.
-- `Drop` best-effort disables both channels and releases the ION buffers.
+- `Drop` best-effort disables both channels and releases the ION buffers. The
+  capture stream must still be active: the ISP applies OSD context updates
+  from the frame interrupt, so disabling after capture stops can block in the
+  driver.
 
 ## Testing
 
@@ -201,10 +209,10 @@ free equals the pre-open baseline after dropping the OSD and VI. Restore
 
 ## Risks and mitigations
 
-- **Separate `/dev/isp_char` open while VI is active.** The vendor OSD helper
-  uses ISP user params independently of the VI handle. Hardware validation
-  confirms a second open works; if it does not, the fallback is to route user
-  params through `Vi`'s ISP session.
+- **ISP handle ownership.** OSD uses the VI session's shared `/dev/isp_char`
+  handle; the initial separate open was replaced because repeated-session
+  behaviour was unreliable and the vendor path uses the VI handle's ISP
+  session. The probe keeps capture active until the OSD session is dropped.
 - **Wrong user-param data layout.** The vendor wrapper rewrites the start of
   `AK_ISP_USER_PARAM`; the serializers pin the layout in host tests and the
   probe is the oracle.
@@ -215,3 +223,63 @@ free equals the pre-open baseline after dropping the OSD and VI. Restore
 - **Font file variability**: only ASCII glyphs are used; malformed/truncated
   files fail loudly at `Font::load`.
 
+## Implementation outcome
+
+Implemented on `feat/anyka-sdk-osd` by Strata qwen4 (`b5b0c803`, `1e0ae98b`,
+`2b950539`, `4383a538`) with parent review fixes in `6cbcb064`. Final host
+gates: 212 `anyka-sdk` tests, `fmt --check`, `clippy --all-targets -D warnings`,
+rustdoc `-D warnings`, and the ARM release library plus `osd_probe` all clean.
+
+Deviations from the plan/design:
+
+- `Osd::open` takes `&Vi` and clones the VI session's shared `/dev/isp_char`
+  handle instead of opening a second file description. The original separate
+  open was replaced after repeated-session hardware behaviour was unreliable;
+  sharing the handle matches the vendor OSD path.
+- The context attribute's `x`/`y` carry the `set_rect` position (vendor
+  `draw_osd` `start_xpos`/`start_ypos`); `draw_str` `x`/`y` are canvas-internal
+  offsets.
+- `set_rect` zeroes the new bitmap before publishing it, matching vendor
+  `request_osd_mem`.
+- The OSD session must be dropped while capture is still active: a disable
+  ioctl after stopping capture can block waiting for a frame interrupt. The
+  probe drops OSD before VI.
+- `frames` is the number of frames captured per OSD state after discarding two;
+  the last captured frame is written so ISP compositing has settled. Default
+  is 25.
+- The probe's per-frame timeout is 15 s. Low-light auto-exposure on the bench
+  camera ran at roughly 1.3–1.4 fps, and the earlier 5 s timeout produced
+  false failures.
+- The initial `Osd::dma_phys` debug accessor was removed; the DMA allocation
+  remains held by the session as `_dma`.
+- Strata's task commits also carry gate-only fixes: `is_multiple_of` parity
+  checks, a collapsible let-chain, `#[allow(clippy::too_many_arguments)]` on
+  the vendor-ABI `osd_context` serializer, validated `as` casts where the
+  vendored core lacks `From` conversions, and a manual `Default` for the
+  128-byte payload array. `Font` is not `Clone`; the probe reads glyph metrics
+  before moving it into `Osd::open`.
+
+Hardware validation (2027-01-02, `192.168.2.198`):
+
+- Uploaded the final ARM binary as `/tmp/osd_final` (416,764 bytes, md5
+  `21f3a1d3895d7e3290f8afa94d7ffa6d`) and ran
+  `/tmp/osd_final /data/sensor /tmp/osd_final 25` with `vendor-daemon` disabled:
+  exit 0. Raw I420 frames were captured for `on`, `update`, `off`, and
+  `reenable` on main (1280x720) and sub (640x360).
+- Converted the frames with ffmpeg and inspected them: `on` shows `OSD PROBE`
+  at top-left and `2027-01-02 00:00:00` at lower right on both channels;
+  `update` shows `00:00:01`; `off` has no overlay; `reenable` restores the
+  label and timestamp.
+- ION free went from 25,165,824 bytes before the session to 10,803,712 after
+  `set_rect` and back to 25,165,824 after the OSD and VI were dropped.
+- A consecutive second session (`frames = 10`) also exited 0 with all four
+  states and returned ION to 25,165,824.
+- `vendor-daemon` was re-enabled through the supervisor; all three sockets
+  returned and `/api/diagnostics` reported `status: healthy`,
+  `degraded_services: []`, and a healthy stream.
+- Evidence logs and frames are under
+  `.superpowers/sdd/2027-01-02-anyka-sdk-osd/` (untracked).
+
+The implementation plan `docs/plans/2027-01-02-anyka-sdk-osd.md` is still present
+and awaits retirement; deleting it requires explicit written permission under
+repository rule 1.
