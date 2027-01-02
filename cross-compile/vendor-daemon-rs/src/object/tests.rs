@@ -63,6 +63,19 @@ fn test_resolve_rejects_wrong_kind() {
 }
 
 #[test]
+fn test_resolve_rejects_tampered_kind_against_live_slot() {
+    let mut t = table();
+    let token = t.register(ObjectKind::Vi, 7).unwrap();
+    let tampered = (token & !u64::from(VD_TOK_KIND_MASK)) | u64::from(ObjectKind::Venc as u32);
+    // The token's kind nibble now matches Venc, but the live slot is still Vi.
+    assert_eq!(
+        t.resolve(tampered, ObjectKind::Venc),
+        Err(ObjectError::KindMismatch)
+    );
+    assert_eq!(*t.resolve(token, ObjectKind::Vi).unwrap(), 7);
+}
+
+#[test]
 fn test_resolve_rejects_stale_epoch() {
     let mut old = table();
     let token = old.register(ObjectKind::Vi, 1).unwrap();

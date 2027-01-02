@@ -95,7 +95,7 @@ pub fn unix_listener(path: &Path) -> io::Result<UnixListener> {
         let bytes = c_path.as_bytes();
         let mut addr: libc::sockaddr_un = std::mem::zeroed();
         addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        if bytes.len() > addr.sun_path.len() {
+        if bytes.len() >= addr.sun_path.len() {
             libc::close(fd);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

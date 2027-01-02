@@ -19,9 +19,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::protocol::{
-    CMD_HELLO, CMD_SHUTDOWN, FrameNotification, MAX_CLIENTS, MAX_REQUEST_SIZE, STATUS_ERROR,
-    STATUS_OK, STREAM_SUB, decode_request_header, encode_response, is_known_command,
-    is_lifecycle_command,
+    CMD_HELLO, CMD_SHUTDOWN, CMD_VENC_GET_STREAM, CMD_VENC_RELEASE_STREAM, CMD_VPSS_DESTROY,
+    CMD_VPSS_INIT, FrameNotification, MAX_CLIENTS, MAX_REQUEST_SIZE, STATUS_ERROR, STATUS_OK,
+    STREAM_SUB, decode_request_header, encode_response, is_known_command, is_lifecycle_command,
 };
 use crate::ring::{Ring, RingError, VD_SHM_VERSION};
 use crate::sys;
@@ -447,6 +447,14 @@ impl Server {
                 RequestAction::Continue => RequestAction::Shutdown,
                 other => other,
             };
+        }
+
+        // C answers these in the dispatcher without involving hardware.
+        if matches!(command, CMD_VPSS_INIT | CMD_VPSS_DESTROY) {
+            return self.reply(stream, STATUS_OK, &[]);
+        }
+        if matches!(command, CMD_VENC_GET_STREAM | CMD_VENC_RELEASE_STREAM) {
+            return self.reply(stream, STATUS_ERROR, &[]);
         }
 
         // Unknown command ids get STATUS_ERROR without reaching the handler.

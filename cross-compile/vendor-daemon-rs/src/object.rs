@@ -35,6 +35,7 @@ pub const VD_TOK_EPOCH_SHIFT: u32 = 16;
 /// Epoch field mask (16 bits).
 pub const VD_TOK_EPOCH_MASK: u32 = 0xFFFF;
 
+/// Object kind tag stored in the token's low nibble.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectKind {
@@ -136,7 +137,7 @@ impl<T> ObjectTable<T> {
     /// and yield the registered value. The token is truncated to its low 32
     /// bits, so callers may pass the full `u64` unchanged.
     pub fn resolve(&mut self, token: u64, expected: ObjectKind) -> Result<&mut T, ObjectError> {
-        let (index, _gen) = self.validate(token, expected)?;
+        let index = self.validate(token, expected)?;
         let slot = &mut self.slots[index];
         // `validate` proved the slot is live, hence the value is `Some`.
         match slot.value.as_mut() {
@@ -148,16 +149,15 @@ impl<T> ObjectTable<T> {
     /// Remove and return the value named by a valid token. Stale or
     /// mismatched tokens are ignored (return `None`), matching C.
     pub fn unregister(&mut self, token: u64, expected: ObjectKind) -> Option<T> {
-        let (index, _gen) = self.validate(token, expected).ok()?;
+        let index = self.validate(token, expected).ok()?;
         let slot = &mut self.slots[index];
         slot.live = false;
         slot.value.take()
     }
 
-    /// Shared validation for `resolve`/`unregister`: truncate the token,
-    /// then check kind, epoch, liveness, and generation in C's order. On
-    /// success returns the slot index and the token's 6-bit generation.
-    fn validate(&self, token: u64, expected: ObjectKind) -> Result<(usize, u32), ObjectError> {
+    /// Shared validation for `resolve`/`unregister`: truncate the token, then
+    /// check kind, epoch, liveness, slot kind, and generation in C's order.
+    fn validate(&self, token: u64, expected: ObjectKind) -> Result<usize, ObjectError> {
         let t = token as u32;
         let kind = t & VD_TOK_KIND_MASK;
         let index = (t >> VD_TOK_INDEX_SHIFT) & VD_TOK_INDEX_MASK;
@@ -176,9 +176,12 @@ impl<T> ObjectTable<T> {
         if !slot.live {
             return Err(ObjectError::SlotFree);
         }
+        if slot.kind != expected {
+            return Err(ObjectError::KindMismatch);
+        }
         if (slot.slot_gen as u32 & VD_TOK_GEN_MASK) != token_gen {
             return Err(ObjectError::StaleGeneration);
         }
-        Ok((index as usize, token_gen))
+        Ok(index as usize)
     }
 }

@@ -304,9 +304,9 @@ pub fn is_lifecycle_command(command: i32) -> bool {
 /// Classify a command as defined in the C `enum cmd_id` wire protocol.
 ///
 /// Unknown command ids get `STATUS_ERROR` without reaching the handler. The
-/// reserved VENC pull commands (16/17) are defined commands and reach the
-/// handler (the C dispatcher answers them with `STATUS_ERROR`); unused gaps
-/// such as 109 and 119 are not known.
+/// server core answers the VPSS no-ops (8/9) and reserved VENC pull commands
+/// (16/17) itself, as the C dispatcher does; unused gaps such as 109 and 119
+/// are not known.
 pub fn is_known_command(command: i32) -> bool {
     matches!(
         command,

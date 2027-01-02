@@ -14,7 +14,7 @@ use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // ---- Layout constants (vd_ring_buffer.h) -----------------------------------
@@ -181,6 +181,18 @@ pub struct Ring {
 // access from multiple `Ring` values is not provided (no `Sync`).
 unsafe impl Send for Ring {}
 
+/// View one aligned `u32` field of the shared mapping as an atomic.
+///
+/// # Safety
+/// `ptr` must point at a live, 4-byte-aligned `u32` inside this ring's
+/// mapping, and every concurrent access to that field must go through the
+/// same atomic view.
+unsafe fn atomic_u32<'a>(ptr: *mut u32) -> &'a AtomicU32 {
+    // SAFETY: the caller guarantees alignment, liveness, and exclusive use of
+    // this atomic view for the field; `AtomicU32` has `u32`'s layout.
+    unsafe { &*ptr.cast::<AtomicU32>() }
+}
+
 impl Ring {
     /// Create (open/truncate/map/initialize) the ring at `path`.
     pub fn create(path: &Path) -> Result<Self, RingError> {
@@ -242,9 +254,36 @@ impl Ring {
 
     /// A copy of the ring header.
     pub fn header(&self) -> RingHeader {
-        // SAFETY: `self.base` is a live `VD_SHM_TOTAL_SIZE` mapping and the
-        // header sits at its start; copy the struct bytes.
-        unsafe { (self.base as *const RingHeader).read_unaligned() }
+        // SAFETY: `self.base` is a live `VD_SHM_TOTAL_SIZE` mapping and every
+        // field is read at its C offset. Mutable fields are read atomically;
+        // immutable fields and padding are read volatile.
+        unsafe {
+            let hdr = self.base as *mut RingHeader;
+            RingHeader {
+                magic: std::ptr::read_volatile(std::ptr::addr_of!((*hdr).magic)),
+                version: std::ptr::read_volatile(std::ptr::addr_of!((*hdr).version)),
+                total_size: std::ptr::read_volatile(std::ptr::addr_of!((*hdr).total_size)),
+                slot_count: std::ptr::read_volatile(std::ptr::addr_of!((*hdr).slot_count)),
+                slot_data_size: std::ptr::read_volatile(std::ptr::addr_of!((*hdr).slot_data_size)),
+                write_seq: atomic_u32(std::ptr::addr_of_mut!((*hdr).write_seq))
+                    .load(Ordering::Acquire),
+                read_seq: atomic_u32(std::ptr::addr_of_mut!((*hdr).read_seq))
+                    .load(Ordering::Acquire),
+                flags: atomic_u32(std::ptr::addr_of_mut!((*hdr).flags)).load(Ordering::Acquire),
+                overflow_count: atomic_u32(std::ptr::addr_of_mut!((*hdr).overflow_count))
+                    .load(Ordering::Relaxed),
+                eviction_count: atomic_u32(std::ptr::addr_of_mut!((*hdr).eviction_count))
+                    .load(Ordering::Relaxed),
+                socket_fallback_count: atomic_u32(std::ptr::addr_of_mut!(
+                    (*hdr).socket_fallback_count
+                ))
+                .load(Ordering::Relaxed),
+                dropped_count: atomic_u32(std::ptr::addr_of_mut!((*hdr).dropped_count))
+                    .load(Ordering::Relaxed),
+                epoch: std::ptr::read_volatile(std::ptr::addr_of!((*hdr).epoch)),
+                _padding: std::ptr::read_volatile(std::ptr::addr_of!((*hdr)._padding)),
+            }
+        }
     }
 
     /// A copy of one slot header, or `None` if the index is out of range.
@@ -253,8 +292,25 @@ impl Ring {
             return None;
         }
         // SAFETY: the index is bounds-checked against `VD_SHM_SLOT_COUNT`, so
-        // the slot header lies inside the live mapping.
-        unsafe { Some((Self::slot_ptr(self.base, index) as *const SlotHeader).read_unaligned()) }
+        // the slot header lies inside the live mapping. `state` is read
+        // atomically; the other fields are written volatile by the producer.
+        unsafe {
+            let slot = Self::slot_ptr(self.base, index);
+            Some(SlotHeader {
+                state: atomic_u32(std::ptr::addr_of_mut!((*slot).state)).load(Ordering::Acquire),
+                frame_len: std::ptr::read_volatile(std::ptr::addr_of!((*slot).frame_len)),
+                timestamp_ms: std::ptr::read_volatile(std::ptr::addr_of!((*slot).timestamp_ms)),
+                _ts_pad: std::ptr::read_volatile(std::ptr::addr_of!((*slot)._ts_pad)),
+                seq_no: std::ptr::read_volatile(std::ptr::addr_of!((*slot).seq_no)),
+                frame_type: std::ptr::read_volatile(std::ptr::addr_of!((*slot).frame_type)),
+                stream_id: std::ptr::read_volatile(std::ptr::addr_of!((*slot).stream_id)),
+                checksum: std::ptr::read_volatile(std::ptr::addr_of!((*slot).checksum)),
+                wall_clock_us: std::ptr::read_volatile(std::ptr::addr_of!((*slot).wall_clock_us)),
+                _reserved2: std::ptr::read_volatile(std::ptr::addr_of!((*slot)._reserved2)),
+                _reserved: std::ptr::read_volatile(std::ptr::addr_of!((*slot)._reserved)),
+                _padding: std::ptr::read_volatile(std::ptr::addr_of!((*slot)._padding)),
+            })
+        }
     }
 
     /// Write one frame; returns the slot index on success.
@@ -264,41 +320,51 @@ impl Ring {
             return Err(RingWriteError::TooLarge);
         }
         // SAFETY: `self.base` is a live mapping owned by this `Ring`; all
-        // pointer arithmetic stays inside it, and the sequence/flag fields are
-        // only touched through packed-field value accesses (no references).
+        // pointer arithmetic stays inside it. Shared header/state fields use
+        // atomics; the copied slot metadata uses volatile writes so the
+        // consumer and a concurrently resetting daemon cannot fold them.
         let slot_index = unsafe {
             let hdr = self.base as *mut RingHeader;
-            if (*hdr).flags & VD_FLAG_SHUTDOWN != 0 {
+            let flags = atomic_u32(std::ptr::addr_of_mut!((*hdr).flags));
+            if flags.load(Ordering::Acquire) & VD_FLAG_SHUTDOWN != 0 {
                 return Err(RingWriteError::Shutdown);
             }
-            fence(Ordering::Acquire);
-            let write_seq = (*hdr).write_seq;
-            let read_seq = (*hdr).read_seq;
-            if write_seq.wrapping_sub(read_seq) >= VD_SHM_SLOT_COUNT {
-                (*hdr).flags |= VD_FLAG_OVERFLOW;
+            let write_seq = atomic_u32(std::ptr::addr_of_mut!((*hdr).write_seq));
+            let read_seq = atomic_u32(std::ptr::addr_of_mut!((*hdr).read_seq));
+            let write_seq_now = write_seq.load(Ordering::Acquire);
+            let read_seq_now = read_seq.load(Ordering::Acquire);
+            if write_seq_now.wrapping_sub(read_seq_now) >= VD_SHM_SLOT_COUNT {
+                flags.fetch_or(VD_FLAG_OVERFLOW, Ordering::Release);
                 return Err(RingWriteError::Full);
             }
-            let slot_index = (write_seq % VD_SHM_SLOT_COUNT) as usize;
+            let slot_index = (write_seq_now % VD_SHM_SLOT_COUNT) as usize;
             let slot = Self::slot_ptr(self.base, slot_index);
-            (*slot).state = VD_SLOT_WRITING;
-            fence(Ordering::Release);
+            let state = atomic_u32(std::ptr::addr_of_mut!((*slot).state));
+            state.store(VD_SLOT_WRITING, Ordering::Release);
             std::ptr::copy_nonoverlapping(
                 frame.data.as_ptr(),
                 Self::data_ptr(self.base, slot_index),
                 frame.data.len(),
             );
             fence(Ordering::Release);
-            (*slot).frame_len = frame.data.len() as u32;
-            (*slot).timestamp_ms = frame.timestamp_ms;
-            (*slot).seq_no = frame.seq_no;
-            (*slot).frame_type = frame.frame_type;
-            (*slot).stream_id = frame.stream_id;
-            (*slot).checksum = 0;
-            (*slot).wall_clock_us = monotonic_wall_us();
-            fence(Ordering::Release);
-            (*slot).state = VD_SLOT_READY;
-            fence(Ordering::Release);
-            (*hdr).write_seq = write_seq.wrapping_add(1);
+            std::ptr::write_volatile(
+                std::ptr::addr_of_mut!((*slot).frame_len),
+                frame.data.len() as u32,
+            );
+            std::ptr::write_volatile(
+                std::ptr::addr_of_mut!((*slot).timestamp_ms),
+                frame.timestamp_ms,
+            );
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*slot).seq_no), frame.seq_no);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*slot).frame_type), frame.frame_type);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*slot).stream_id), frame.stream_id);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*slot).checksum), 0);
+            std::ptr::write_volatile(
+                std::ptr::addr_of_mut!((*slot).wall_clock_us),
+                monotonic_wall_us(),
+            );
+            state.store(VD_SLOT_READY, Ordering::Release);
+            write_seq.fetch_add(1, Ordering::Release);
             slot_index
         };
         Ok(slot_index)
@@ -307,25 +373,36 @@ impl Ring {
     /// Evict the oldest READY P/Pi slot, advancing `read_seq`.
     pub fn evict_oldest_pframe(&mut self) -> Option<usize> {
         // SAFETY: `self.base` is a live mapping owned by this `Ring`; the scan
-        // only reads and writes slot headers and the read sequence inside it.
+        // only touches slot headers and the read sequence inside it. A slot is
+        // cleared only if a CAS still sees it READY, and read_seq advances by
+        // one relative to the live value so a concurrent consumer release is
+        // never lost.
         unsafe {
             let hdr = self.base as *mut RingHeader;
-            fence(Ordering::Acquire);
-            let read_seq = (*hdr).read_seq;
-            let write_seq = (*hdr).write_seq;
-            let mut index = read_seq;
-            while index < write_seq {
+            let read_seq = atomic_u32(std::ptr::addr_of_mut!((*hdr).read_seq));
+            let write_seq = atomic_u32(std::ptr::addr_of_mut!((*hdr).write_seq));
+            let write_seq_now = write_seq.load(Ordering::Acquire);
+            let mut index = read_seq.load(Ordering::Acquire);
+            while index < write_seq_now {
                 let slot_index = (index % VD_SHM_SLOT_COUNT) as usize;
                 let slot = Self::slot_ptr(self.base, slot_index);
-                let frame_type = (*slot).frame_type;
-                let state = (*slot).state;
-                if (frame_type == VD_FRAME_TYPE_P || frame_type == VD_FRAME_TYPE_PI)
-                    && state == VD_SLOT_READY
-                {
-                    (*slot).state = VD_SLOT_EMPTY;
-                    fence(Ordering::Release);
-                    (*hdr).read_seq = read_seq.wrapping_add(1);
-                    return Some(slot_index);
+                let state = atomic_u32(std::ptr::addr_of_mut!((*slot).state));
+                if state.load(Ordering::Acquire) == VD_SLOT_READY {
+                    let frame_type =
+                        std::ptr::read_volatile(std::ptr::addr_of!((*slot).frame_type));
+                    if (frame_type == VD_FRAME_TYPE_P || frame_type == VD_FRAME_TYPE_PI)
+                        && state
+                            .compare_exchange(
+                                VD_SLOT_READY,
+                                VD_SLOT_EMPTY,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                    {
+                        read_seq.fetch_add(1, Ordering::AcqRel);
+                        return Some(slot_index);
+                    }
                 }
                 index = index.wrapping_add(1);
             }
@@ -336,18 +413,22 @@ impl Ring {
     /// Clear sequences/flags/counters/slot states; keep geometry and epoch.
     pub fn reset(&mut self) {
         // SAFETY: `self.base` is a live mapping owned by this `Ring`; the reset
-        // only clears sequence, flag, counter and slot-state fields.
+        // only clears sequence, flag, counter and slot-state fields through
+        // their atomic views.
         unsafe {
             let hdr = self.base as *mut RingHeader;
-            (*hdr).write_seq = 0;
-            (*hdr).read_seq = 0;
-            (*hdr).flags = 0;
-            (*hdr).overflow_count = 0;
-            (*hdr).eviction_count = 0;
-            (*hdr).socket_fallback_count = 0;
-            (*hdr).dropped_count = 0;
+            atomic_u32(std::ptr::addr_of_mut!((*hdr).write_seq)).store(0, Ordering::Release);
+            atomic_u32(std::ptr::addr_of_mut!((*hdr).read_seq)).store(0, Ordering::Release);
+            atomic_u32(std::ptr::addr_of_mut!((*hdr).flags)).store(0, Ordering::Release);
+            atomic_u32(std::ptr::addr_of_mut!((*hdr).overflow_count)).store(0, Ordering::Relaxed);
+            atomic_u32(std::ptr::addr_of_mut!((*hdr).eviction_count)).store(0, Ordering::Relaxed);
+            atomic_u32(std::ptr::addr_of_mut!((*hdr).socket_fallback_count))
+                .store(0, Ordering::Relaxed);
+            atomic_u32(std::ptr::addr_of_mut!((*hdr).dropped_count)).store(0, Ordering::Relaxed);
             for index in 0..VD_SHM_SLOT_COUNT as usize {
-                (*Self::slot_ptr(self.base, index)).state = VD_SLOT_EMPTY;
+                let slot = Self::slot_ptr(self.base, index);
+                atomic_u32(std::ptr::addr_of_mut!((*slot).state))
+                    .store(VD_SLOT_EMPTY, Ordering::Release);
             }
             fence(Ordering::Release);
         }
@@ -356,12 +437,11 @@ impl Ring {
     /// Set the SHUTDOWN flag.
     pub fn shutdown(&mut self) {
         // SAFETY: `self.base` is a live mapping owned by this `Ring`; only the
-        // flags field is touched.
+        // flags field is touched, through its atomic view.
         unsafe {
             let hdr = self.base as *mut RingHeader;
-            let flags = (*hdr).flags;
-            (*hdr).flags = flags | VD_FLAG_SHUTDOWN;
-            fence(Ordering::Release);
+            atomic_u32(std::ptr::addr_of_mut!((*hdr).flags))
+                .fetch_or(VD_FLAG_SHUTDOWN, Ordering::Release);
         }
     }
 
@@ -369,9 +449,20 @@ impl Ring {
     pub fn is_shutdown(&self) -> bool {
         // SAFETY: `self.base` is a live mapping; the header sits at its start.
         unsafe {
-            let hdr = self.base as *const RingHeader;
-            (*hdr).flags & VD_FLAG_SHUTDOWN != 0
+            let hdr = self.base as *mut RingHeader;
+            atomic_u32(std::ptr::addr_of_mut!((*hdr).flags)).load(Ordering::Acquire)
+                & VD_FLAG_SHUTDOWN
+                != 0
         }
+    }
+
+    /// Consume the ring without unmapping or unlinking its file.
+    ///
+    /// Intended for the daemon's wedged-worker path: if a worker may still
+    /// write through the mapping, the process must exit without `Drop`
+    /// unmapping it. The next daemon generation recreates the file.
+    pub fn leak(self) {
+        std::mem::forget(self);
     }
 
     /// Pointer to the header of slot `index`, inside the live mapping.

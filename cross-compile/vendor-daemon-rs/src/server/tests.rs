@@ -100,6 +100,15 @@ fn read_notification(stream: &mut UnixStream) -> FrameNotification {
     FrameNotification::from_le_bytes(&bytes)
 }
 
+fn assert_closed(outcome: std::io::Result<usize>, what: &str) {
+    let closed = match &outcome {
+        Ok(0) => true,
+        Err(err) => err.kind() == std::io::ErrorKind::ConnectionReset,
+        Ok(_) => false,
+    };
+    assert!(closed, "{what}, got {outcome:?}");
+}
+
 fn exit_of(rx: &mpsc::Receiver<ServerExit>) -> ServerExit {
     rx.recv_timeout(TEST_TIMEOUT)
         .unwrap_or_else(|e| panic!("server did not exit: {e}"))
@@ -228,6 +237,30 @@ fn test_context_shares_ring_and_notifier() {
 }
 
 #[test]
+fn test_frame_notifier_reports_dead_peer_and_recovers_after_clear() {
+    let notifier = FrameNotifier::new();
+    let (server_end, mut client_end) = UnixStream::pair().unwrap_or_else(|e| panic!("pair: {e}"));
+    notifier.store_main(server_end, 0);
+    let notification = FrameNotification {
+        slot_index: 2,
+        frame_len: 20,
+        flags: VD_NOTIFY_LAST_FRAGMENT,
+        stream_id: STREAM_MAIN,
+        seq_no: 9,
+    };
+    assert!(notifier.notify(STREAM_MAIN, &notification).is_ok());
+    let mut bytes = [0u8; 20];
+    client_end
+        .read_exact(&mut bytes)
+        .unwrap_or_else(|e| panic!("read notification: {e}"));
+    assert_eq!(bytes, notification.to_le_bytes());
+    drop(client_end);
+    assert!(notifier.notify(STREAM_MAIN, &notification).is_err());
+    notifier.clear_main();
+    assert!(notifier.notify(STREAM_MAIN, &notification).is_ok());
+}
+
+#[test]
 fn test_hello_returns_epoch_and_version() {
     let paths = test_paths("hello");
     let server = Server::bind(config(&paths)).unwrap_or_else(|e| panic!("bind: {e}"));
@@ -328,6 +361,36 @@ fn test_unknown_command_gets_error_without_handler() {
 }
 
 #[test]
+fn test_core_answers_vpss_and_reserved_commands_without_handler() {
+    let paths = test_paths("core-commands");
+    let server = Server::bind(config(&paths)).unwrap_or_else(|e| panic!("bind: {e}"));
+    let mut client = connect(&paths.ctrl);
+    let (handler, seen) = TestHandler::new();
+    let rx = spawn(server, handler);
+
+    // C answers the VPSS lifecycle no-ops with OK and the reserved pull
+    // commands with STATUS_ERROR in the dispatcher, not in a handler.
+    for command in [CMD_VPSS_INIT, CMD_VPSS_DESTROY] {
+        send_request(&mut client, command, &[]);
+        assert_eq!(read_response(&mut client).0, STATUS_OK);
+    }
+    for command in [CMD_VENC_GET_STREAM, CMD_VENC_RELEASE_STREAM] {
+        send_request(&mut client, command, &[]);
+        assert_eq!(read_response(&mut client).0, STATUS_ERROR);
+    }
+    let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        seen.is_empty(),
+        "handler must not see core-answered commands"
+    );
+    drop(seen);
+
+    send_request(&mut client, CMD_SHUTDOWN, &[]);
+    assert_eq!(read_response(&mut client).0, STATUS_OK);
+    assert!(matches!(exit_of(&rx), ServerExit::CleanShutdown));
+}
+
+#[test]
 fn test_oversized_request_length_crashes() {
     let paths = test_paths("oversize");
     let server = Server::bind(config(&paths)).unwrap_or_else(|e| panic!("bind: {e}"));
@@ -388,10 +451,7 @@ fn test_max_clients_counts_control_and_frame_clients() {
     let mut extra = connect(&paths.ctrl);
     let mut byte = [0u8; 1];
     let outcome = extra.read(&mut byte);
-    assert!(
-        matches!(outcome, Ok(0) | Err(_)),
-        "extra control client should be closed, got {outcome:?}"
-    );
+    assert_closed(outcome, "extra control client should be closed");
 
     // The four accepted clients still work; the first becomes control.
     send_request(&mut first, CMD_SHUTDOWN, &[]);
@@ -410,10 +470,7 @@ fn test_second_frame_client_is_rejected_and_first_still_receives() {
     // The second connection is closed by the server: EOF or error on read.
     let mut byte = [0u8; 1];
     let outcome = second.read(&mut byte);
-    assert!(
-        matches!(outcome, Ok(0) | Err(_)),
-        "expected the extra frame client to be closed, got {outcome:?}"
-    );
+    assert_closed(outcome, "expected the extra frame client to be closed");
     // The first client is still the registered one: notifications arrive.
     send_request(&mut ctrl, CMD_VENC_SET_IFRAME, &le(STREAM_MAIN));
     assert_eq!(read_response(&mut ctrl).0, STATUS_OK);

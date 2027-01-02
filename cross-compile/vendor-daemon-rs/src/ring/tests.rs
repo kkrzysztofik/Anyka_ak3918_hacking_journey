@@ -1,8 +1,8 @@
 //! Ring layout, epoch, write-ordering, overflow, eviction, reset, shutdown,
 //! and unlink-on-drop tests.
 //!
-//! Packed-struct fields are copied into locals before `assert_eq!`, because
-//! taking a reference to a packed field is undefined behaviour.
+//! Shared-memory fields are copied into locals before `assert_eq!` so the
+//! tests never hold references into the mapping.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};

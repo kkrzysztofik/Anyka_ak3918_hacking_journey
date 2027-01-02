@@ -82,7 +82,8 @@ impl VideoClock {
     /// value, exactly as the C video push worker does.
     pub fn normalize(&mut self, raw_timestamp_ms: u32) -> u32 {
         let Some(first_ms) = self.first_timestamp_ms else {
-            // First frame: publish the anchor as 0 and start fresh.
+            // First frame: publish the anchor as 0 and start fresh. C resets
+            // correction/last-out in start_push before the first frame.
             self.first_timestamp_ms = Some(raw_timestamp_ms);
             self.last_raw_timestamp_ms = raw_timestamp_ms;
             self.raw_timestamp_epoch_ms = 0;
