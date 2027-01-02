@@ -257,10 +257,10 @@ Implemented on 2027-01-02 on branch `feat/vendor-daemon-rs` (base `4bb719ee`).
 Code commits: `682a928a` (protocol), `bebf97af` (ring), `32135e27` (objects),
 `12a224fd` (push clocks), `3d45747f` (server), parent fixes `796bc094`,
 Claude-review fixes `c52e8341`, bot-review fixes `d37fb8e6`, and Copilot-review
-fixes `e0434a48`. Docs: `ba9ed44c` (plan), `3d281f67` (approval), and this
-outcome update.
+fixes `e0434a48`, plus the generation-wrap test commit `f16b7588`. Docs:
+`ba9ed44c` (plan), `3d281f67` (approval), and this outcome update.
 
-Host validation at `e0434a48`: 71 `vendor-daemon-rs` tests pass, the merged
+Host validation at `f16b7588`: 71 `vendor-daemon-rs` tests pass, the merged
 `anyka-sdk` baseline is 262 passing, `fmt --check`, clippy
 `--all-targets -D warnings`, rustdoc `-D warnings`, and the ARM release library
 build all pass. Server tests passed 10 consecutive runs. No binary, SDK
