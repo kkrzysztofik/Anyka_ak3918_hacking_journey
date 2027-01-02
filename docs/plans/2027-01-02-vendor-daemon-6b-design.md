@@ -66,9 +66,12 @@ pins:
   deviation; full Main profile is not a 6b goal.
 - **VENC open workarounds:** the C handler calls `ak_venc_set_check_scene(0)`, `ak_venc_set_method(METHOD_ISIZE_CTRL)`, and reads back `ak_venc_get_gop_len`. Those guard vendor-encoder defaults: scene detection overrides GOP, keyframes grow past the ring slot, and the open-time GOP can be ignored. The Hantro path has no scene-detection override, takes its explicit GOP from the encoder/RC configuration, and sizes output buffers from geometry; it has no equivalent vendor methods to call or read back. The daemon therefore applies the requested `goplen` through the SDK spec and does not perform a runtime GOP readback probe.
 - **FPS switching:** the vendor `libplat_vi` FPS-switch thread is not ported.
-  `ISP_GET_LUM_FACTOR` uses `AK_ISP_GET_AE_RUN_INFO`, `AK_ISP_GET_FRAME_RATE`,
-  and the current sensor FPS to choose the high/low exposure limit; this matches
-  the steady-state formula but not a transient mid-FPS switch.
+  VI startup and the day/night switch apply the profile's high frame rate to
+  the sensor (the `init_fps_info` equivalent), and `ISP_GET_LUM_FACTOR` uses
+  `AK_ISP_GET_AE_RUN_INFO`, `AK_ISP_GET_FRAME_RATE`, and the live sensor FPS to
+  choose the high/low exposure limit. Two-level FPS attributes are supported;
+  three-level packed attributes are rejected. This matches the steady-state
+  formula but not a transient mid-FPS switch.
 - **Power-line frequency:** ported with the vendor `isp_set_hz` formula and a
   cached default exposure step/time-min from startup AE attributes; the
   vendor's force-anti-flicker flag is always false.
@@ -401,3 +404,88 @@ audio phase.
 
 Slot-B deployment, full ONVIF/RTSP/FLV/audio/OSD/imaging parity matrix, 24-hour
 soak, C-source removal, and any `onvif-rust` or SD-payload change.
+
+## Implementation outcome
+
+Implemented on branch `feat/vendor-daemon-6b`. The C daemon remains the
+production daemon; no SD payload, C source, or onvif-rust change is part of
+this work. The implementation plan
+`docs/plans/2027-01-02-vendor-daemon-6b.md` is retained pending explicit
+permission to delete it.
+
+### Final gates
+
+- `anyka-sdk`: **321 tests passed**; `cargo fmt --check`, clippy
+  `--all-targets -D warnings`, rustdoc `-D warnings`, host examples, and ARM
+  release lib + examples all pass.
+- `vendor-daemon-rs`: **188 tests passed**; fmt, clippy, rustdoc, and the ARM
+  release binary all pass.
+- Both ARM ELFs have only `libgcc_s.so.1` and `libc.so.0` in `NEEDED`.
+  Camera-usable executables must be linked with
+  `-Wl,--dynamic-linker=/mnt/anyka_hack/lib/ld-uClibc.so.1`,
+  `-Wl,--disable-new-dtags,-rpath,/mnt/anyka_hack/lib:/mnt/anyka_hack/onvif/lib`,
+  and `-Wl,--hash-style=both` (plus the existing non-PIE flags). A plain target
+  build emits `/lib/ld-linux.so.3`, which the camera does not have; record this
+  in the 6c deployment build. Both final camera binaries report the uClibc
+  interpreter and RPATH verifiably with `readelf`.
+
+### Camera validation (2027-01-02, 192.168.2.198)
+
+The C daemon was stopped for the probes and restored afterward. Evidence is
+kept in the worktree's ignored `.superpowers/sdd/2027-01-02-vendor-daemon-6b/`
+directory (probe logs, daemon start/stop logs, diagnostics JSON).
+
+- `vi_probe /data/sensor 25 1`: passed; 25 main/sub frames, ION free and
+  capacity restored to 25165824.
+- `venc_probe --vi /data/sensor /tmp/vd6b-venc 1 25`: passed; 25 main and 25
+  sub frames, 0 drops, ION restored. Output was written under `/tmp` for this
+  pre-reboot run and was cleared by a later reboot.
+- `osd_probe /data/sensor /mnt/anyka_hack/vd6b-evidence/vd6b-osd 25`: passed;
+  main/sub canvases, on/update/off/reenable frames written to SD, ION restored.
+  An earlier attempt writing raw frames to `/tmp` on the 36 MB camera caused a
+  reboot from RAM pressure; rerunning with SD output resolved it.
+- `audio_probe`: capture at 8000 and 16000 Hz passed (15 and 27 frames); play
+  `ok.raw` passed (expected 2043 ms, elapsed 2118 ms, `FINISHED`); 3-cycle
+  stress passed (fd 4 to 4, RSS 452 to 516 kB).
+- `isp_probe /data/sensor 1`: initially failed at the luminance-factor step
+  with `current fps matches no configured level`. The camera profiles use
+  two-level FPS (day 15/15, night 10/10), and the SDK had never applied the
+  profile's high rate to the sensor. Added `AK_ISP_SET_SENSOR_FPS` and an
+  `init_fps` step at VI startup and after a day/night switch; the final
+  `isp_probe` passed: effects/clamp, BLC restore, MWB gains preserved, WB type
+  round-trip, `lum_factor=249`, AE/AWB/run-info reads, flip/mirror, and
+  day/night. Style-id write was skipped because `/etc/jffs2/styleId` is absent
+  on this camera.
+- Rust daemon smoke: started from `/tmp` with the C daemon disabled and
+  onvif-rust started fresh against it. All three sockets and the 2,097,216-byte
+  ring were present; `HELLO` returned `status=0`, `len=8`, epoch
+  `1090818365`, shm version `4`. Diagnostics reported `status: healthy`,
+  `degraded_services: []`, and a fresh `stream_frame_age_ms`. Main RTSP
+  returned H.264 1280x720 plus AAC, sub RTSP returned H.264 640x360, and both
+  decoded with ffmpeg. Audio push exited with `frames_pushed=1254`.
+- Clean shutdown: an earlier SIGTERM attempt hung in the driver because
+  `Backend` dropped `objects` (the last `Vi`, stopping capture) before its
+  separate `osd` field, so `Osd::drop` issued ISP disable ioctls after capture
+  stopped. Dropping `osd` first in the clean-exit hook fixed it; the retest
+  logged `vendor-daemon exiting cleanly`, removed all three sockets and the
+  ring, and exited without a reboot. A short `HELLO` client disconnect also
+  exited the daemon, which is the intended crash-only rule and matches C.
+- Production restore: C `vendor-daemon` and onvif-rust were re-enabled; final
+  `/api/diagnostics` was HTTP 200, `status: healthy`,
+  `degraded_services: []`, with fresh stream frame age. The supervisor config
+  has both services enabled again. Test helper binaries may remain under
+  `/tmp` until the next reboot.
+
+### Corrections found on hardware
+
+- **Sensor FPS initialization:** `isp::control::init_fps` reads
+  `AK_ISP_GET_FRAME_RATE`, validates the vendor two-level limits, and writes
+  `AK_ISP_SET_SENSOR_FPS` with the high rate at startup and after a day/night
+  switch. Three-level packed FPS attributes are rejected; the shipped camera
+  uses two levels. This makes `ISP_GET_LUM_FACTOR` and the power-line step
+  calculation see the live sensor FPS; `set_exptimemax_by_curfps` and
+  `load_def_awb_step` remain unported along with the vendor FPS thread.
+- **OSD shutdown order:** `Backend::on_exit` now drops `osd` before stopping
+  push workers and detaching VENC, so OSD disable runs while capture is still
+  active.
+
