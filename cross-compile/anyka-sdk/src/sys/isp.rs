@@ -7,6 +7,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::Arc;
 
 const ISP_DEVICE: &str = "/dev/isp_char";
 
@@ -58,8 +59,14 @@ struct SensorInitPara {
     reg_info: u32,
 }
 
+/// Shared `/dev/isp_char` handle.
+///
+/// Clones refer to the same open file description, so OSD and VI share one
+/// ISP session instead of opening the device twice. The vendor OSD path runs
+/// on the VI handle's ISP session for the same reason.
+#[derive(Clone)]
 pub(crate) struct IspDevice {
-    file: File,
+    file: Arc<File>,
 }
 
 impl IspDevice {
@@ -73,7 +80,9 @@ impl IspDevice {
             .write(true)
             .custom_flags(libc::O_CLOEXEC)
             .open(path)?;
-        Ok(Self { file })
+        Ok(Self {
+            file: Arc::new(file),
+        })
     }
 
     fn ioctl_raw(&self, command: u32, argument: *mut c_void) -> io::Result<()> {

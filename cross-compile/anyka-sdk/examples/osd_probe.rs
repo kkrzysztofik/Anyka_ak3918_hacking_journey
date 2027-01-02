@@ -36,7 +36,9 @@ const TIMESTAMP_UPDATE: &str = "2027-01-02 00:00:01";
 const DEFAULT_SENSOR_CONFIG: &str = "/data/sensor";
 const DEFAULT_PREFIX: &str = "/tmp/osd_probe";
 const DEFAULT_FRAMES: u32 = 25;
-const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+// Low-light auto-exposure can stretch the frame interval well past 15 fps;
+// the timeout only fails a genuinely stalled stream.
+const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug)]
 struct ProbeError(String);
@@ -200,7 +202,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         width: SUB_WIDTH,
         height: SUB_HEIGHT,
     };
-    let mut osd = Osd::open(pool.clone(), font, main_res, sub_res)?;
+    let mut osd = Osd::open(pool.clone(), font, main_res, sub_res, &vi)?;
     let mut dims = [Resolution {
         width: 0,
         height: 0,
@@ -226,14 +228,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         osd.set_rect(channel, 0, 0, dims[index].width, dims[index].height)?;
     }
     println!("ion after rect set: free={}", pool.free_bytes());
-    for channel in [OsdChannel::Main, OsdChannel::Sub] {
-        println!(
-            "channel {name}: dma phys 0x{dma:08x}",
-            name = channel_name(channel),
-            dma = osd.dma_phys(channel)?,
-        );
-    }
-
     // Static label plus timestamp on both channels.
     for (index, channel) in [OsdChannel::Main, OsdChannel::Sub].into_iter().enumerate() {
         let (glyph_height, advance) = metrics[index];
@@ -285,7 +279,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     capture_label(&mut vi, &prefix, "reenable", frames)?;
 
-    // Release every ION user, then verify the pool returned to baseline.
+    // Drop the OSD while capture is still active: the ISP applies OSD
+    // disable updates on a frame interrupt. The VI drop that follows then
+    // stops capture. Release every ION user and verify the baseline.
     drop(osd);
     drop(vi);
     let free = pool.free_bytes();

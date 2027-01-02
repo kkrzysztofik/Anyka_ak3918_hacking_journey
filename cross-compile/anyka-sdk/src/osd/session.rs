@@ -9,7 +9,7 @@
 
 use crate::sys::ion::{IonBuffer, IonPool};
 use crate::sys::isp::IspDevice;
-use crate::vi::Resolution;
+use crate::vi::{Resolution, Vi};
 
 use super::user_param::{self, DEFAULT_COLOR_TABLE};
 use super::{Canvas, Font, OsdChannel, OsdError, OsdStyle};
@@ -68,7 +68,7 @@ struct CanvasBuffers {
     width: u32,
     height: u32,
     bitmap: IonBuffer,
-    dma: IonBuffer,
+    _dma: IonBuffer,
 }
 
 struct ChannelState {
@@ -80,6 +80,10 @@ struct ChannelState {
 
 /// An OSD session: one ION-backed canvas per video channel, registered
 /// with the ISP through user-parameter ioctls.
+///
+/// Keep the owning VI capture stream active while enabling, drawing, or
+/// dropping the session: the ISP applies OSD context updates from the frame
+/// interrupt, so disabling after capture stops can block in the driver.
 pub struct Osd {
     pool: IonPool,
     isp: IspDevice,
@@ -90,27 +94,28 @@ pub struct Osd {
 }
 
 impl Osd {
-    /// Opens the OSD session: opens `/dev/isp_char`, uploads the default
-    /// colour table, and initialises the channel states. No canvas is
-    /// allocated until [`Osd::set_rect`] succeeds.
+    /// Opens the OSD session on the VI session's shared ISP device, uploads
+    /// the default colour table, and initialises the channel states. No
+    /// canvas is allocated until [`Osd::set_rect`] succeeds.
     ///
     /// # Errors
     ///
-    /// Returns [`OsdError::InvalidRect`] for a zero resolution,
-    /// [`OsdError::Isp`] when the ISP device cannot be opened or the
+    /// Returns [`OsdError::InvalidRect`] for a zero resolution and
+    /// [`OsdError::Isp`] when the VI session has no shared ISP device or the
     /// colour table is rejected.
     pub fn open(
         pool: IonPool,
         font: Font,
         main: Resolution,
         sub: Resolution,
+        vi: &Vi,
     ) -> Result<Self, OsdError> {
         for resolution in [main, sub] {
             if resolution.width == 0 || resolution.height == 0 {
                 return Err(OsdError::InvalidRect);
             }
         }
-        let isp = IspDevice::open().map_err(OsdError::Isp)?;
+        let isp = vi.isp_user_param_device().map_err(OsdError::Isp)?;
         isp.set_user_param(&user_param::color_table(&DEFAULT_COLOR_TABLE))
             .map_err(OsdError::Isp)?;
         Ok(Self {
@@ -140,25 +145,6 @@ impl Osd {
             OsdChannel::Sub => self.sub.video,
         };
         Ok(channel_canvas_max(video, channel))
-    }
-
-    /// Physical address of the channel's registered OSD DMA buffer, or
-    /// [`OsdError::NotConfigured`] before [`Osd::set_rect`] succeeds. Useful
-    /// for correlating ISP driver logs with this session.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OsdError::NotConfigured`] when the channel has no canvas.
-    pub fn dma_phys(&self, channel: OsdChannel) -> Result<u32, OsdError> {
-        let state = match channel {
-            OsdChannel::Main => &self.main,
-            OsdChannel::Sub => &self.sub,
-        };
-        state
-            .canvas
-            .as_ref()
-            .map(|canvas| canvas.dma.phys())
-            .ok_or(OsdError::NotConfigured)
     }
 
     /// Sets the drawing style. Existing canvas pixels keep their old palette
@@ -221,7 +207,8 @@ impl Osd {
         let bitmap_size = (width as usize * height as usize) / 2;
         let dma_size = width as usize * height as usize;
         let dma_size32 = u32::try_from(dma_size).map_err(|_| OsdError::InvalidRect)?;
-        let bitmap = self.pool.alloc(bitmap_size)?;
+        let mut bitmap = self.pool.alloc(bitmap_size)?;
+        bitmap.bytes_mut().fill(0);
         let dma = self.pool.alloc(dma_size)?;
         self.isp
             .set_user_param(&user_param::osd_mem(channel, dma.phys(), dma_size32))
@@ -230,7 +217,7 @@ impl Osd {
             width,
             height,
             bitmap,
-            dma,
+            _dma: dma,
         });
         state.x = x;
         state.y = y;
