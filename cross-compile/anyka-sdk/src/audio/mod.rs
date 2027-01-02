@@ -27,7 +27,7 @@ pub enum AudioError {
     AoAlreadyOpen,
     #[error("audio capture has not been started")]
     NotRunning,
-    #[error("audio hardware runs at {actual} Hz, more than 1% from the requested {requested} Hz")]
+    #[error("audio hardware runs at {actual} Hz, more than 2% from the requested {requested} Hz")]
     RateMismatch { requested: u32, actual: u32 },
     #[error("timed out waiting for audio capture data")]
     Timeout,
@@ -35,13 +35,13 @@ pub enum AudioError {
     InvalidPcm,
 }
 
-/// Accept no reported rate (unknown) or one within 1% of the request.
+/// Accept no reported rate (unknown) or one within 2% of the request.
 ///
-/// The AK3918 ADC reports `8012` Hz for an `8000` Hz request; the vendor
-/// daemon uses the requested rate without resampling. The guard only rejects
-/// a gross mismatch.
+/// The AK3918 ADC reports `8012` Hz for an `8000` Hz request and `47348` Hz
+/// for a `48000` Hz request; the vendor daemon uses the requested rate without
+/// resampling. The guard only rejects a gross mismatch.
 pub(crate) fn rate_matches(requested: u32, actual: u32) -> bool {
-    actual == 0 || actual.abs_diff(requested) <= requested / 100
+    actual == 0 || actual.abs_diff(requested) <= requested / 50
 }
 
 #[cfg(test)]
@@ -49,13 +49,16 @@ mod tests {
     use super::rate_matches;
 
     #[test]
-    fn test_rate_matches_allows_one_percent_clock_deviation() {
+    fn test_rate_matches_allows_two_percent_clock_deviation() {
         assert!(rate_matches(8000, 0));
         assert!(rate_matches(8000, 8012));
-        assert!(rate_matches(8000, 8080));
-        assert!(rate_matches(8000, 7920));
-        assert!(!rate_matches(8000, 8081));
-        assert!(!rate_matches(8000, 7919));
+        assert!(rate_matches(8000, 8160));
+        assert!(rate_matches(8000, 7840));
+        assert!(!rate_matches(8000, 8161));
+        assert!(!rate_matches(8000, 7839));
+        assert!(rate_matches(48000, 47348));
+        assert!(rate_matches(48000, 47040));
+        assert!(!rate_matches(48000, 47039));
         assert!(!rate_matches(8000, 16000));
     }
 }

@@ -30,7 +30,7 @@ Baseline after worktree setup: `$CARGO test --target x86_64-unknown-linux-gnu -p
 2. A stereo AI request against a mono ADC: timestamps/frame sizes stay in mono sample units, while `PcmFrame::data` duplicates every mono sample; a 4-byte aligned mono frame must never be truncated.
 3. AO clips below the 4096-byte threshold or an empty/unaligned clip: reject empty/unaligned input, never hang silently, and keep every play-status transition (Ready, DataNotEnough, Playing, Finished) faithful.
 4. Repeated open/start/stop/drop and partial `read`/`write` calls: owner guards release after the fd closes, stop/start resets pending data, writes retry partial counts, and no stale queued frames survive.
-5. A driver-reported `actual_rate` more than 1% from the requested rate: fail with `RateMismatch` instead of emitting grossly wrong-speed audio; normal clock deviation (the ADC reports 8012 Hz for 8000 Hz) and a zero/unknown `actual_rate` are accepted.
+5. A driver-reported `actual_rate` more than 2% from the requested rate: fail with `RateMismatch` instead of emitting grossly wrong-speed audio; normal clock deviation (the ADC reports 8012 Hz for 8000 Hz and 47348 Hz for 48000 Hz) and a zero/unknown `actual_rate` are accepted.
 
 ---
 
@@ -97,7 +97,7 @@ pub enum AudioError {
     AoAlreadyOpen,
     #[error("audio capture has not been started")]
     NotRunning,
-    #[error("audio hardware runs at {actual} Hz, more than 1% from the requested {requested} Hz")]
+    #[error("audio hardware runs at {actual} Hz, more than 2% from the requested {requested} Hz")]
     RateMismatch { requested: u32, actual: u32 },
     #[error("timed out waiting for audio capture data")]
     Timeout,
@@ -105,7 +105,7 @@ pub enum AudioError {
     InvalidPcm,
 }
 ```
-- `pub(crate) fn rate_matches(requested: u32, actual: u32) -> bool` in `audio/mod.rs`: true when `actual == 0` or `actual.abs_diff(requested) <= requested / 100` (one percent tolerance for normal clock deviation).
+- `pub(crate) fn rate_matches(requested: u32, actual: u32) -> bool` in `audio/mod.rs`: true when `actual == 0` or `actual.abs_diff(requested) <= requested / 50` (two percent tolerance for normal clock deviation).
 - `#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum InputSource { Mic, LineIn }`.
 - `#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct AiConfig { pub sample_rate: u32, pub channels: u8, pub frame_interval_ms: u16, pub source: InputSource }`; `AiConfig::new(sample_rate, channels)` sets `frame_interval_ms = 100` and `source = InputSource::Mic`.
 - `#[derive(Debug, Clone, PartialEq, Eq)] pub struct PcmFrame { pub data: Vec<i16>, pub timestamp_ms: u64 }` (end-of-frame timestamp, vendor semantics).
@@ -229,7 +229,7 @@ audio_probe stress <rate> <channels> <cycles>
 - [ ] Check dynamic dependencies: `readelf -d` on the probe; no NEEDED entry for `libplat_ai`, `libplat_ao`, `libmpi_aenc`, or `libakaudiofilter`, and no `libakaudiofilter` string/load path.
 - [ ] Upload the exact probe to the camera (`192.168.2.198`) using the existing telnet/FTP tooling; make it executable in `/tmp` and verify its hash matches.
 - [ ] Stop the vendor daemon using `/tmp/supctl disable vendor-daemon`; verify the vendor-daemon process is gone and its `/tmp/vd-*.sock` sockets are removed. Rebuild/upload the static helper if `/tmp` was lost after a reboot.
-- [ ] Capture live AAC with the daemon stopped: run `audio_probe capture 8000 1 4 /tmp/cap8.aac` and `audio_probe capture 16000 1 4 /tmp/cap16.aac`. Also attempt `audio_probe capture 48000 2 2 /tmp/cap48s.aac`; record whether the driver accepts requested stereo. Copy the files back and host-verify with `ffprobe -v error -show_entries stream=codec_name,profile,sample_rate,channels -of default=nw=1` and `ffmpeg -v error -f aac -i <file> -f null -`. Both 8 kHz and 16 kHz captures must decode as AAC-LC at the configured rate/channels; record the stereo result and any driver error.
+- [ ] Capture live AAC with the daemon stopped: run `audio_probe capture 8000 1 4 /tmp/cap8.aac`, `audio_probe capture 16000 1 4 /tmp/cap16.aac`, `audio_probe capture 16000 2 2 /tmp/cap16s.aac`, and `audio_probe capture 48000 2 2 /tmp/cap48s.aac`. The ADC reports 8012 Hz for 8000 and 47348 Hz for 48000, both within the 2% clock tolerance. Copy the files back and host-verify with `ffprobe -v error -show_entries stream=codec_name,profile,sample_rate,channels -of default=nw=1` and `ffmpeg -v error -f aac -i <file> -f null -`. All captures must decode as AAC-LC at the configured rate/channels; record any driver error.
 - [ ] Confirm the event clip exists on camera (`/mnt/anyka_hack/onvif/sounds/ok.raw`, 65,388 bytes, 16 kHz mono); upload it from `SD_card_contents/anyka_hack/onvif/sounds/ok.raw` if missing. Run `audio_probe play 16000 1 3 /mnt/anyka_hack/onvif/sounds/ok.raw`; expect exit 0, Finished, and elapsed close to the printed expected ~2043 ms. Record the line and watchdog/error output.
 - [ ] Run `audio_probe stress 8000 1 5` (and repeat with 16000 if time allows); record cycle progress, fd counts, and RSS. `fd_after` must not exceed `fd_before` and RSS must not grow each cycle.
 - [ ] Restore with `/tmp/supctl enable vendor-daemon`; wait for the three sockets and verify `/api/diagnostics` is healthy with `degraded_services: []` and a fresh stream age.
