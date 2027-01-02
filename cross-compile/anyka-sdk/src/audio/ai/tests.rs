@@ -260,6 +260,15 @@ fn test_ai_start_rejects_rate_mismatch() {
 }
 
 #[test]
+fn test_ai_start_accepts_clock_deviation() {
+    let state = Arc::new(Mutex::new(FakeState::new()));
+    lock(&state).features.actual_rate = 8012;
+    let mut ai = ai_with(&state, config(8000, 1, 100));
+    ai.start().expect("start with 12 Hz clock offset");
+    assert!(ai.read_frame(Some(Duration::ZERO)).is_err());
+}
+
+#[test]
 fn test_ai_read_frame_requires_start() {
     let state = Arc::new(Mutex::new(FakeState::new()));
     let mut ai = ai_with(&state, config(8000, 1, 100));

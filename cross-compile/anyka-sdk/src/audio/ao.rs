@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::sys::pcm::{AO_DEVICE, DevPcm, PcmAccess, PcmParams, PcmPort};
 
-use super::AudioError;
+use super::{AudioError, rate_matches};
 
 /// The DAC is always configured stereo, mirroring the vendor daemon.
 const DRIVER_CHANNELS: u32 = 2;
@@ -258,7 +258,7 @@ impl Ao {
         self.port.set_params(&params)?;
         self.port.prepare()?;
         let features = self.port.get_features()?;
-        if features.actual_rate != 0 && features.actual_rate != self.config.sample_rate {
+        if !rate_matches(self.config.sample_rate, features.actual_rate) {
             return Err(AudioError::RateMismatch {
                 requested: self.config.sample_rate,
                 actual: features.actual_rate,

@@ -133,10 +133,11 @@ the daemon needs one handle per device.
 
 One shared `AudioError` covers validation, I/O, ownership, timeout, and rate
 mismatch. `AacError` stays separate. After `prepare`/`set_params`, AI and AO read
-`IOC_GET_FEATS`; if `actual_rate` is nonzero and differs from the requested rate,
-the operation fails with `RateMismatch` instead of emitting wrong-speed audio
-(the no-resample path cannot compensate). A zero `actual_rate` is treated as
-unknown and accepted.
+`IOC_GET_FEATS`; a nonzero `actual_rate` more than 1% away from the requested
+rate fails with `RateMismatch` instead of emitting grossly wrong-speed audio
+(the no-resample path cannot compensate). The AK3918 ADC reports 8012 Hz for an
+8000 Hz request, so normal clock deviation within 1% is accepted. A zero
+`actual_rate` is treated as unknown and accepted.
 
 AI start order: apply the configured source if unmuted, then `PAUSE`, `SET_PARS`,
 `PREPARE`, `GET_FEATS` rate check, `PAUSE`, `RESUME` with an `int` zero (AEC/NR/AGC
@@ -232,7 +233,8 @@ healthy afterward. Evidence is saved under
 - AI is pull-based with no capture thread and no 360 ms startup drop; the driver
   period buffer absorbs consumer jitter, and callers can drop startup data.
 - AI/AO are single-owner per process, unlike the vendor shared handles.
-- Driver-reported rate mismatches fail instead of being ignored; filters,
+- Driver-reported rates more than 1% from the request fail; normal clock
+  deviation (the ADC reports 8012 Hz for 8000 Hz) is accepted. Filters,
   resampling, AEC/NR/AGC, ASLC/EQ, and resampler buffer paths are not ported.
 - Board amplifier GPIO handling is not in the SDK; the probe mirrors the daemon
   low-only policy for hardware validation.

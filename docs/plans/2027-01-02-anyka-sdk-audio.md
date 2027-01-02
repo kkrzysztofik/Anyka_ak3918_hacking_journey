@@ -30,7 +30,7 @@ Baseline after worktree setup: `$CARGO test --target x86_64-unknown-linux-gnu -p
 2. A stereo AI request against a mono ADC: timestamps/frame sizes stay in mono sample units, while `PcmFrame::data` duplicates every mono sample; a 4-byte aligned mono frame must never be truncated.
 3. AO clips below the 4096-byte threshold or an empty/unaligned clip: reject empty/unaligned input, never hang silently, and keep every play-status transition (Ready, DataNotEnough, Playing, Finished) faithful.
 4. Repeated open/start/stop/drop and partial `read`/`write` calls: owner guards release after the fd closes, stop/start resets pending data, writes retry partial counts, and no stale queued frames survive.
-5. A driver-reported `actual_rate` different from the requested rate: fail with `RateMismatch` instead of emitting wrong-speed audio; a zero/unknown `actual_rate` is accepted.
+5. A driver-reported `actual_rate` more than 1% from the requested rate: fail with `RateMismatch` instead of emitting grossly wrong-speed audio; normal clock deviation (the ADC reports 8012 Hz for 8000 Hz) and a zero/unknown `actual_rate` are accepted.
 
 ---
 
@@ -97,7 +97,7 @@ pub enum AudioError {
     AoAlreadyOpen,
     #[error("audio capture has not been started")]
     NotRunning,
-    #[error("audio hardware runs at {actual} Hz, not the requested {requested} Hz")]
+    #[error("audio hardware runs at {actual} Hz, more than 1% from the requested {requested} Hz")]
     RateMismatch { requested: u32, actual: u32 },
     #[error("timed out waiting for audio capture data")]
     Timeout,
@@ -105,6 +105,7 @@ pub enum AudioError {
     InvalidPcm,
 }
 ```
+- `pub(crate) fn rate_matches(requested: u32, actual: u32) -> bool` in `audio/mod.rs`: true when `actual == 0` or `actual.abs_diff(requested) <= requested / 100` (one percent tolerance for normal clock deviation).
 - `#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum InputSource { Mic, LineIn }`.
 - `#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct AiConfig { pub sample_rate: u32, pub channels: u8, pub frame_interval_ms: u16, pub source: InputSource }`; `AiConfig::new(sample_rate, channels)` sets `frame_interval_ms = 100` and `source = InputSource::Mic`.
 - `#[derive(Debug, Clone, PartialEq, Eq)] pub struct PcmFrame { pub data: Vec<i16>, pub timestamp_ms: u64 }` (end-of-frame timestamp, vendor semantics).
@@ -115,7 +116,7 @@ pub enum AudioError {
 - Constants: `SAMPLE_BITS = 16`, `PERIOD_BYTES = 2048`, `PERIODS = 16`, `THRESHOLD = 2048`, `SAMPLE_BYTES = 2`, `POLL_INTERVAL = 10 ms`, source values Mic = (sources 2, dev 1), LineIn = (sources 4, dev 2), mute sources = 0, max volume = 8, gain argument = `volume - 1`.
 - Validate rate `8000..=64000`, channels `1..=2`, interval `10..=200` in that order. `frame_bytes = (rate as u64 * frame_interval_ms as u64 * 2 / 1000) as usize`, then `+1` if odd. `bytes_to_duration_ms(bytes, rate) = 1000 * bytes / (rate * 2)` using `u64`; zero-rate is impossible after validation.
 - `PcmParams` for start: rate = config rate, channels = config channels (vendor behavior), sample_bits = 16, period_bytes = 2048, periods = 16, threshold = 2048, reserved = 0.
-- `start`: if already started return `Ok(())`. If unmuted and `applied_source != Some(source)`, send `set_sources` then `set_device` and record the applied source. Then `pause`, `set_params`, `prepare`, `get_features`; if `actual_rate != 0 && actual_rate != sample_rate` return `RateMismatch`; then `pause`, `resume(Some(0))`. On success set `started = true` and clear pending, queue, previous timestamp. Leave `started` false on any error. The resume flags are an `int` zero so AEC/NR/AGC stay off.
+- `start`: if already started return `Ok(())`. If unmuted and `applied_source != Some(source)`, send `set_sources` then `set_device` and record the applied source. Then `pause`, `set_params`, `prepare`, `get_features`; if `!rate_matches(sample_rate, actual_rate)` return `RateMismatch`; then `pause`, `resume(Some(0))`. On success set `started = true` and clear pending, queue, previous timestamp. Leave `started` false on any error. The resume flags are an `int` zero so AEC/NR/AGC stay off.
 - `set_source`: store the desired source. If muted, send nothing. If unmuted and `applied_source != Some(source)`, send source/device and record. Calling it with the already-applied source sends nothing.
 - `set_volume`: reject `>8` with `InvalidVolume`. `0` sends `set_sources(0)` and sets muted. `>0`: if muted, apply the desired source and clear muted, then send `set_gain(volume - 1)`. On apply-source failure muted stays true; on gain failure the source stays restored.
 - `read_frame`: return `NotRunning` if not started. Return a queued frame if present. Loop: if pending has `frame_bytes`, generate frames; otherwise read up to `data_length` only when `data_length >= PERIOD_BYTES` (2048). Read exactly one full period using `read` repeatedly (retry partial counts; a zero count becomes `io::ErrorKind::UnexpectedEof`, wrapped in `AudioError::Io`), append to pending, and continue. When no full period is available, return `Timeout` if `Some(timeout)` has elapsed; otherwise sleep `min(10 ms, remaining timeout)`; `Some(Duration::ZERO)` tries once then times out, `None` waits indefinitely. Keep pending bytes across a timeout.
@@ -129,6 +130,7 @@ pub enum AudioError {
 - `test_ai_owner_is_exclusive` — claim, second claim is `AiAlreadyOpen`, drop, reclaim succeeds.
 - `test_ai_start_applies_source_and_disables_filters` — start with default Mic emits source 2/device 1, then pause, set_params with the pinned params, prepare, get_features, pause, resume(Some(0)); features `actual_rate = 8000`.
 - `test_ai_start_rejects_rate_mismatch` — features `actual_rate = 16000` for a requested 8000 returns `RateMismatch { requested: 8000, actual: 16000 }`, and `read_frame` then returns `NotRunning`.
+- `test_ai_start_accepts_clock_deviation` — features `actual_rate = 8012` for a requested 8000 starts successfully.
 - `test_ai_read_frame_requires_start` — `NotRunning` before start.
 - `test_ai_read_frame_chunks_periods_and_carries_partial_frames` — 8 kHz/100 ms (1600-byte frames) with two 2048-byte periods returns two frames carrying 448/896 bytes; sample data is in order and no samples are lost.
 - `test_ai_read_frame_duplicates_mono_for_stereo` — channels=2 produces `[s0, s0, s1, s1, ...]` from mono input while the timer math still uses mono bytes.
@@ -162,7 +164,7 @@ pub enum AudioError {
 
 **Implementation notes:**
 - Constants: driver channels `2`, period_bytes `4096`, periods `12`, threshold/data threshold `4096`, sample_bits `16`; DAC source `4`; play device HP `1`; mute sources `0`; max volume `6`; gain argument `volume - 1`; status poll interval is the caller's choice.
-- Lazy `configure()` on the first `write_pcm` only: if not muted, send `set_sources(4)` then `set_device(1)`; then `pause`, `set_params(rate, channels=2, sample_bits=16, period_bytes=4096, periods=12, threshold=4096, reserved=0)`, `prepare`, `get_features`; reject nonzero `actual_rate != sample_rate` with `RateMismatch`; set configured only after all steps succeed. Muted first write skips the source/device calls but still configures params. Do not call `resume` here.
+- Lazy `configure()` on the first `write_pcm` only: if not muted, send `set_sources(4)` then `set_device(1)`; then `pause`, `set_params(rate, channels=2, sample_bits=16, period_bytes=4096, periods=12, threshold=4096, reserved=0)`, `prepare`, `get_features`; reject with `RateMismatch` unless `rate_matches(sample_rate, actual_rate)`; set configured only after all steps succeed. Muted first write skips the source/device calls but still configures params. Do not call `resume` here.
 - `write_pcm`: reject empty slices and slices whose length is not a multiple of the input channel count with `InvalidPcm`. Call `configure()` first. Convert in chunks: mono input up to 1024 samples (4096 stereo bytes), stereo input up to 2048 samples (4096 bytes), emitting little-endian 16-bit samples and duplicating each mono sample into L/R. Loop `port.write` until each chunk is fully written; a zero write is an `io::ErrorKind::WriteZero` error. After all chunks, call `poll_play_status()` once, then add the total stereo output bytes to `data_sent`; this order matches the vendor `pcm_dac_write`. If the status poll fails, return the error without adding the bytes.
 - `poll_play_status`: query the driver status (`!= 0` is active). Ready + active: `resume(None)` then Playing. Ready + inactive and `data_sent < 4096`: DataNotEnough. Ready + inactive and `data_sent >= 4096`: stay Ready. Playing + inactive: Finished. Finished or DataNotEnough + active: `resume(None)` then Playing. Other combinations stay unchanged. Return the new state.
 - `play_status` is the public wrapper around `poll_play_status`. `set_speaker(enable)` sends `set_speaker(enable)` immediately and keeps no state. `clear_buffer` sends `reset` only; it does not touch status or `data_sent`. `notice_frame_end` sends `notice_end`. `Drop` closes the fd via the port and releases the owner; it does not send speaker or stop ioctls.
@@ -181,6 +183,7 @@ pub enum AudioError {
 - `test_ao_play_status_reaches_finished_and_resumes` — after entering Playing, inactive status returns Finished; active status in Finished calls `resume(None)` and returns Playing; the same resume path is covered from DataNotEnough.
 - `test_ao_play_status_short_data_not_enough` — Ready + inactive with `data_sent < 4096` returns DataNotEnough; with `data_sent >= 4096` it stays Ready.
 - `test_ao_rate_mismatch_fails_before_writing` — features `actual_rate = 16000` for a requested 8000 returns `RateMismatch` and no write occurs; a second attempt still requires configuration (configured stayed false).
+- `test_ao_clock_deviation_is_accepted` — features `actual_rate = 8012` for a requested 8000 writes normally.
 - `test_ao_write_failure_is_reported` — a fake write error is returned and `data_sent` does not grow.
 - `test_ao_is_send` — `assert_send::<Ao>()`.
 

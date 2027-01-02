@@ -455,6 +455,20 @@ fn test_ao_rate_mismatch_fails_before_writing() {
 }
 
 #[test]
+fn test_ao_clock_deviation_is_accepted() {
+    let state = Arc::new(Mutex::new(FakeState::new()));
+    lock(&state).features.actual_rate = 8012;
+    let mut ao = make_ao(
+        FakePort {
+            state: Arc::clone(&state),
+        },
+        config(8000, 1),
+    );
+    ao.write_pcm(&[1]).expect("write with 12 Hz clock offset");
+    assert_eq!(lock(&state).written, [1, 0, 1, 0]);
+}
+
+#[test]
 fn test_ao_write_failure_is_reported() {
     let state = Arc::new(Mutex::new(FakeState::new()));
     lock(&state).features.actual_rate = 8_000;
