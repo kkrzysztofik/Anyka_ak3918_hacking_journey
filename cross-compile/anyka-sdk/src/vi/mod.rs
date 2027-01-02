@@ -3,7 +3,7 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -677,6 +677,8 @@ impl CaptureState {
 
 struct ViShared {
     state: Mutex<CaptureState>,
+    /// Number of live [`Vi`] handles; the last one to drop closes hardware.
+    handles: AtomicUsize,
 }
 
 static VI_OWNER: AtomicBool = AtomicBool::new(false);
@@ -724,13 +726,25 @@ impl ViShared {
 ///
 /// Typical call order: [`Vi::open`] -> [`Vi::set_channel_attr`] ->
 /// [`Vi::capture_on`] -> [`Vi::get_frame`] -> [`Vi::capture_off`]. Only one
-/// session holds the process-wide VI/ISP owner. A returned [`ViFrame`] keeps
-/// its capture slot leased until the last clone is dropped, at which point the
-/// slot is requeued. If a stop fails, later calls report
-/// [`ViError::CleanupRequired`] until [`Vi::capture_off`] succeeds.
+/// session holds the process-wide VI/ISP owner. `Vi` is clonable: clones
+/// share the capture state and owner, and hardware closes only when the last
+/// clone is dropped. A returned [`ViFrame`] keeps its capture slot leased
+/// until the last clone is dropped, at which point the slot is requeued. If a
+/// stop fails, later calls report [`ViError::CleanupRequired`] until
+/// [`Vi::capture_off`] succeeds.
 pub struct Vi {
     shared: Arc<ViShared>,
     diagnostics: Vec<IspDiagnostic>,
+}
+
+impl Clone for Vi {
+    fn clone(&self) -> Self {
+        self.shared.handles.fetch_add(1, Ordering::AcqRel);
+        Self {
+            shared: Arc::clone(&self.shared),
+            diagnostics: self.diagnostics.clone(),
+        }
+    }
 }
 
 impl Vi {
@@ -849,6 +863,19 @@ impl Vi {
         let layout = buffer_layout(normalized.main, normalized.sub, sensor)?;
         state.attr = Some(normalized);
         state.layout = Some(layout);
+        Ok(())
+    }
+
+    /// Sets sensor flip and mirror through the ISP driver.
+    ///
+    /// Mirrors the vendor `isp_set_flip_mirror` ioctl and may be called
+    /// while capture is active. The vendor also caches the values for its
+    /// own re-application logic, which has no SDK getter, so this is
+    /// write-only.
+    pub fn set_flip_mirror(&mut self, flip: bool, mirror: bool) -> Result<(), ViError> {
+        let mut state = self.lock()?;
+        state.begin_call()?;
+        state.isp.set_flip_mirror(flip, mirror)?;
         Ok(())
     }
 
@@ -1041,6 +1068,7 @@ impl Vi {
         Self {
             shared: Arc::new(ViShared {
                 state: Mutex::new(state),
+                handles: AtomicUsize::new(1),
             }),
             diagnostics,
         }
@@ -1053,6 +1081,9 @@ impl Vi {
 
 impl Drop for Vi {
     fn drop(&mut self) {
+        if self.shared.handles.fetch_sub(1, Ordering::AcqRel) > 1 {
+            return;
+        }
         if let Ok(mut state) = self.shared.state.lock() {
             state.closing = true;
             if state.leased_count == 0 {

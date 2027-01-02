@@ -14,6 +14,7 @@ struct FakeState {
     writes: Vec<ModuleCall>,
     sensor: Vec<Vec<u8>>,
     refs: Vec<Isp3dNrRef>,
+    flip_mirror: Vec<IspFlipMirror>,
     fail_command: Option<(u32, i32)>,
     fail_sensor: bool,
     fail_ref: bool,
@@ -65,6 +66,15 @@ impl IspPort for FakeIsp {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
         state.refs.push(*attr);
+        Ok(())
+    }
+
+    fn set_flip_mirror(&mut self, info: &IspFlipMirror) -> io::Result<()> {
+        self.state
+            .lock()
+            .expect("fake state")
+            .flip_mirror
+            .push(*info);
         Ok(())
     }
 }
@@ -143,7 +153,7 @@ fn test_isp_start_fails_on_sensor_load() {
 #[test]
 fn test_isp_start_zero_extends_v3_module() {
     let mut cfg = fixture_cfg(3);
-    cfg.modules_mut()[0].bytes.truncate(8);
+    cfg.subfiles_mut()[0].1.modules[0].bytes.truncate(8);
     let original_payload = cfg.modules()[0].bytes[4..8].to_vec();
     let (fake, state) = FakeIsp::new();
     let (_session, diagnostics) = start(&cfg, Box::new(fake)).expect("start v3 ISP");

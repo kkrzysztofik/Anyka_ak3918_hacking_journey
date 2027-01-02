@@ -1,5 +1,5 @@
 use super::*;
-use crate::isp::{Isp3dNrRef, IspDiagnostic, IspPort, fixture_cfg};
+use crate::isp::{Isp3dNrRef, IspDiagnostic, IspFlipMirror, IspPort, fixture_cfg};
 use crate::sys::ion::IonError;
 use crate::sys::v4l2::V4l2Buffer;
 use std::collections::VecDeque;
@@ -570,6 +570,7 @@ struct FakeIspState {
     writes: Vec<(u32, Vec<u8>)>,
     sensor: Vec<Vec<u8>>,
     refs: Vec<Isp3dNrRef>,
+    flip_mirror: Vec<IspFlipMirror>,
     fail_command: Option<(u32, i32)>,
 }
 
@@ -583,6 +584,7 @@ impl FakeIsp {
             writes: Vec::new(),
             sensor: Vec::new(),
             refs: Vec::new(),
+            flip_mirror: Vec::new(),
             fail_command: None,
         }));
         (
@@ -617,6 +619,11 @@ impl IspPort for FakeIsp {
 
     fn set_3d_nr_ref(&mut self, attr: &Isp3dNrRef) -> io::Result<()> {
         self.state.lock().expect("isp").refs.push(*attr);
+        Ok(())
+    }
+
+    fn set_flip_mirror(&mut self, info: &IspFlipMirror) -> io::Result<()> {
+        self.state.lock().expect("isp").flip_mirror.push(*info);
         Ok(())
     }
 }
@@ -1256,5 +1263,51 @@ fn test_validate_failure_does_not_park_a_leased_slot() {
             .filter(|(slot, _, _)| *slot == 3)
             .count(),
         1
+    );
+}
+
+#[test]
+fn test_vi_is_send_and_sync() {
+    fn assert_send<T: Send>() {}
+    fn assert_sync<T: Sync>() {}
+    assert_send::<Vi>();
+    assert_sync::<Vi>();
+}
+
+#[test]
+fn test_vi_clone_keeps_capture_until_last_handle_drops() {
+    let (mut vi, video_state, _allocator_state, _isp_state) = configured_session();
+    vi.capture_on().expect("capture on");
+    let second = vi.clone();
+    drop(vi);
+    assert_eq!(video_state.lock().expect("video").stream_off, 0);
+    drop(second);
+    assert_eq!(video_state.lock().expect("video").stream_off, 1);
+}
+
+#[test]
+fn test_vi_clone_with_live_frame_closes_on_last_handle_and_frame_drop() {
+    let (mut vi, video_state, _allocator_state, _isp_state) = configured_session();
+    vi.capture_on().expect("capture on");
+    let frame = vi.get_frame(Duration::from_secs(1)).expect("frame");
+    let second = vi.clone();
+    drop(vi);
+    assert_eq!(video_state.lock().expect("video").stream_off, 0);
+    drop(second);
+    assert_eq!(video_state.lock().expect("video").stream_off, 0);
+    drop(frame);
+    assert_eq!(video_state.lock().expect("video").stream_off, 1);
+}
+
+#[test]
+fn test_set_flip_mirror_sends_expected_payload() {
+    let (mut vi, _video_state, _allocator_state, isp_state) = configured_session();
+    vi.set_flip_mirror(true, false).expect("set flip mirror");
+    assert_eq!(
+        isp_state.lock().expect("isp").flip_mirror,
+        vec![IspFlipMirror {
+            flip_en: 1,
+            mirror_en: 0,
+        }]
     );
 }

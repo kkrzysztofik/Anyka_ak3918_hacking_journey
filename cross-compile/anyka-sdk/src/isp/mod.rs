@@ -7,11 +7,14 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-pub(crate) use crate::sys::isp::Isp3dNrRef;
 use crate::sys::isp::IspDevice;
+pub(crate) use crate::sys::isp::{Isp3dNrRef, IspFlipMirror};
 
 pub(crate) mod config;
 pub(crate) mod modules;
+
+/// Subfile id of the day-mode configuration in a multi-mode sensor file.
+pub(crate) const DAY_SUBFILE_ID: u8 = 0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ModuleBlock {
@@ -22,17 +25,18 @@ pub(crate) struct ModuleBlock {
 #[derive(Debug)]
 pub(crate) struct SensorCfgInner {
     pub(crate) source: PathBuf,
-    pub(crate) version: u32,
     pub(crate) sensor_id: u32,
     pub(crate) style_id: u8,
-    pub(crate) modules: Vec<ModuleBlock>,
-    pub(crate) sensor_regs: Vec<u8>,
+    /// All parsed subfiles keyed by subfile id (0..=4), in file order.
+    pub(crate) subfiles: Vec<(u8, config::DayConfig)>,
 }
 
 /// Parsed sensor ISP configuration loaded from an `isp_*.conf` file.
 ///
-/// Clones share the parsed module and register data cheaply so the
-/// configuration can stay alive for the ISP session.
+/// Keeps every parsed subfile keyed by subfile id so day/night switching can
+/// reload another mode, while the day subfile remains the default
+/// configuration used at startup. Clones share the parsed data cheaply so
+/// the configuration can stay alive for the ISP session.
 #[derive(Debug, Clone)]
 pub struct SensorCfg {
     inner: Arc<SensorCfgInner>,
@@ -41,20 +45,16 @@ pub struct SensorCfg {
 impl SensorCfg {
     pub(crate) fn from_parts(
         source: PathBuf,
-        version: u32,
         sensor_id: u32,
         style_id: u8,
-        modules: Vec<ModuleBlock>,
-        sensor_regs: Vec<u8>,
+        subfiles: Vec<(u8, config::DayConfig)>,
     ) -> Self {
         Self {
             inner: Arc::new(SensorCfgInner {
                 source,
-                version,
                 sensor_id,
                 style_id,
-                modules,
-                sensor_regs,
+                subfiles,
             }),
         }
     }
@@ -75,22 +75,47 @@ impl SensorCfg {
     }
 
     pub(crate) fn version(&self) -> u32 {
-        self.inner.version
+        match self.day() {
+            Some(config) => config.version,
+            None => 0,
+        }
     }
 
     pub(crate) fn modules(&self) -> &[ModuleBlock] {
-        &self.inner.modules
+        match self.day() {
+            Some(config) => &config.modules,
+            None => &[],
+        }
     }
 
     pub(crate) fn sensor_regs(&self) -> &[u8] {
-        &self.inner.sensor_regs
+        match self.day() {
+            Some(config) => &config.sensor_regs,
+            None => &[],
+        }
+    }
+
+    /// Returns one subfile's parsed configuration by subfile id (0..=4).
+    ///
+    /// The day subfile (0) is the startup configuration; other ids back
+    /// day/night mode switching.
+    pub(crate) fn subfile(&self, subfile_id: u8) -> Option<&config::DayConfig> {
+        self.inner
+            .subfiles
+            .iter()
+            .find(|(id, _)| *id == subfile_id)
+            .map(|(_, config)| config)
+    }
+
+    fn day(&self) -> Option<&config::DayConfig> {
+        self.subfile(DAY_SUBFILE_ID)
     }
 
     #[cfg(test)]
-    pub(crate) fn modules_mut(&mut self) -> &mut [ModuleBlock] {
+    pub(crate) fn subfiles_mut(&mut self) -> &mut [(u8, config::DayConfig)] {
         Arc::get_mut(&mut self.inner)
             .expect("unique test config")
-            .modules
+            .subfiles
             .as_mut_slice()
     }
 }
@@ -202,6 +227,7 @@ pub(crate) trait IspPort: Send {
     fn write_module(&mut self, command: u32, payload: &[u8]) -> io::Result<()>;
     fn load_sensor(&mut self, registers: &[u8]) -> io::Result<()>;
     fn set_3d_nr_ref(&mut self, attr: &Isp3dNrRef) -> io::Result<()>;
+    fn set_flip_mirror(&mut self, info: &IspFlipMirror) -> io::Result<()>;
 }
 
 impl IspPort for IspDevice {
@@ -215,6 +241,10 @@ impl IspPort for IspDevice {
 
     fn set_3d_nr_ref(&mut self, attr: &Isp3dNrRef) -> io::Result<()> {
         IspDevice::set_3d_nr_ref(self, attr)
+    }
+
+    fn set_flip_mirror(&mut self, info: &IspFlipMirror) -> io::Result<()> {
+        IspDevice::set_flip_mirror(self, info)
     }
 }
 
@@ -245,6 +275,19 @@ impl IspSession {
             .set_3d_nr_ref(attr)
             .map_err(|source| IspError::Ioctl {
                 operation: "AK_ISP_SET_3D_NR_REF",
+                source,
+            })
+    }
+
+    pub(crate) fn set_flip_mirror(&mut self, flip: bool, mirror: bool) -> Result<(), IspError> {
+        let info = IspFlipMirror {
+            flip_en: i32::from(flip),
+            mirror_en: i32::from(mirror),
+        };
+        self.port
+            .set_flip_mirror(&info)
+            .map_err(|source| IspError::Ioctl {
+                operation: "AK_ISP_SET_FLIP_MIRROR",
                 source,
             })
     }
@@ -316,11 +359,16 @@ pub(crate) fn fixture_cfg(version: u32) -> SensorCfg {
         .collect();
     SensorCfg::from_parts(
         PathBuf::from("/test/isp.conf"),
-        version,
         0x1084,
         0,
-        modules,
-        vec![0x11; 32],
+        vec![(
+            DAY_SUBFILE_ID,
+            config::DayConfig {
+                version,
+                modules,
+                sensor_regs: vec![0x11; 32],
+            },
+        )],
     )
 }
 

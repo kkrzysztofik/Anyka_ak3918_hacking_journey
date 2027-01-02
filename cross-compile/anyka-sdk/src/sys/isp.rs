@@ -14,6 +14,7 @@ const ISP_DEVICE: &str = "/dev/isp_char";
 pub(crate) const AK_ISP_SET_3D_NR_REF: u32 = 0x4004_4967;
 pub(crate) const AK_ISP_INIT_SENSOR_DEV: u32 = 0x4004_4969;
 pub(crate) const AK_ISP_SET_USER_PARAMS: u32 = 0x4004_496d;
+pub(crate) const AK_ISP_SET_FLIP_MIRROR: u32 = 0x4004_4979;
 pub(crate) const AK_ISP_USER_CID_SET_OSD_COLOR_TABLE_ATTR: u32 = 0x4005_490a;
 pub(crate) const AK_ISP_USER_CID_SET_MAIN_CHANNEL_OSD_CONTEXT_ATTR: u32 = 0x4005_490b;
 pub(crate) const AK_ISP_USER_CID_SET_SUB_CHANNEL_OSD_CONTEXT_ATTR: u32 = 0x4005_490c;
@@ -36,6 +37,15 @@ impl Default for IspUserParam {
             data: [0; 128],
         }
     }
+}
+
+/// Flip/mirror request matching the C `isp_flip_mirror_info`: two 32-bit
+/// enables written by `AK_ISP_SET_FLIP_MIRROR`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct IspFlipMirror {
+    pub(crate) flip_en: i32,
+    pub(crate) mirror_en: i32,
 }
 
 #[allow(dead_code)]
@@ -140,6 +150,13 @@ impl IspDevice {
         self.ioctl_raw(
             AK_ISP_SET_3D_NR_REF,
             attr as *const Isp3dNrRef as *mut c_void,
+        )
+    }
+
+    pub(crate) fn set_flip_mirror(&self, info: &IspFlipMirror) -> io::Result<()> {
+        self.ioctl_raw(
+            AK_ISP_SET_FLIP_MIRROR,
+            info as *const IspFlipMirror as *mut c_void,
         )
     }
 

@@ -58,3 +58,12 @@ fn test_isp_user_param_is_132_bytes() {
     };
     assert_eq!(param.id, 0x4005_490a);
 }
+
+#[test]
+fn test_flip_mirror_command_and_layout_are_pinned() {
+    // _IOW('I', 121, int) — AK_ISP_SET_FLIP_MIRROR in ak_isp_char.h.
+    assert_eq!(AK_ISP_SET_FLIP_MIRROR, 0x4004_4979);
+    assert_eq!(size_of::<IspFlipMirror>(), 8);
+    assert_eq!(offset_of!(IspFlipMirror, flip_en), 0);
+    assert_eq!(offset_of!(IspFlipMirror, mirror_en), 4);
+}
