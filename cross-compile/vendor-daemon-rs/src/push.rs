@@ -399,14 +399,17 @@ pub enum SlotStatus {
     JoinPending,
 }
 
-/// Why [`PushManager::start_video`] refused to start a slot.
-#[derive(Debug)]
+/// Why a push slot start was refused.
+#[derive(Debug, thiserror::Error)]
 pub enum StartError {
     /// The stream id maps to no slot.
+    #[error("stream id maps to no push slot")]
     InvalidSlot,
     /// The slot holds a detached worker that may still touch shared state.
+    #[error("push slot holds a detached worker")]
     JoinPending,
     /// The worker thread could not be spawned.
+    #[error("worker thread spawn failed: {0}")]
     Spawn(std::io::Error),
 }
 
@@ -418,9 +421,10 @@ struct PushSlot {
     completion: Option<mpsc::Receiver<()>>,
 }
 
-/// The three push slots (main, sub; audio arrives in Task 10), their
-/// workers, and the join policy. Ported from C's `g_push_streams` plus
-/// `handle_venc_start_push`/`stop_push_slot`.
+/// The three push slots (main, sub, audio), their workers, and the join
+/// policy. Ported from C's `g_push_streams` plus
+/// `handle_venc_start_push`/`stop_push_slot` and the audio start/stop
+/// handlers.
 pub struct PushManager {
     slots: Vec<PushSlot>,
     join_timeout: Duration,
@@ -501,6 +505,44 @@ impl PushManager {
         stream_id: u32,
         mut source: Box<dyn VideoPushSource>,
     ) -> Result<(), StartError> {
+        let ring = Arc::clone(&self.ring);
+        let frames = self.frames.clone();
+        let anchor = Arc::clone(&self.anchor);
+        self.start_slot(stream_id, format!("vd-push-{stream_id}"), move |stop| {
+            run_video_worker(
+                stream_id,
+                &stop,
+                source.as_mut(),
+                &ring,
+                &frames,
+                &anchor,
+                Path::new(HEARTBEAT_PATH),
+            );
+        })
+    }
+
+    /// Start the audio push worker (Task 10) with `body` as its loop.
+    ///
+    /// The caller's body owns the audio chain and tears it down when the
+    /// loop ends, so every stop path — slot stop, stop-all, shutdown —
+    /// closes the ADC and the encoder after the worker joins.
+    pub fn start_audio_slot(
+        &mut self,
+        body: impl FnOnce(Arc<AtomicBool>) + Send + 'static,
+    ) -> Result<(), StartError> {
+        self.start_slot(STREAM_AUDIO, "vd-push-audio".to_string(), body)
+    }
+
+    /// The shared slot-start policy: slot validation, the idempotence and
+    /// join-pending rules, the main-slot anchor clear, the ring reset when
+    /// no other slot is active, and the bounded spawn with its completion
+    /// channel. A spawn failure drops `body` without running it.
+    fn start_slot(
+        &mut self,
+        stream_id: u32,
+        thread_name: String,
+        body: impl FnOnce(Arc<AtomicBool>) + Send + 'static,
+    ) -> Result<(), StartError> {
         let Some(index) = slot_index(stream_id) else {
             return Err(StartError::InvalidSlot);
         };
@@ -531,23 +573,12 @@ impl PushManager {
         }
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (completion_tx, completion) = mpsc::channel();
-        let ring = Arc::clone(&self.ring);
-        let frames = self.frames.clone();
-        let anchor = Arc::clone(&self.anchor);
         // The closure owns one stop-flag view; the slot keeps the other.
         let closure_stop_flag = Arc::clone(&stop_flag);
         let handle = std::thread::Builder::new()
-            .name(format!("vd-push-{stream_id}"))
+            .name(thread_name)
             .spawn(move || {
-                run_video_worker(
-                    stream_id,
-                    &closure_stop_flag,
-                    source.as_mut(),
-                    &ring,
-                    &frames,
-                    &anchor,
-                    Path::new(HEARTBEAT_PATH),
-                );
+                body(Arc::clone(&closure_stop_flag));
                 // A send failure only means the receiver was dropped, which
                 // happens once stop gave up waiting; nothing to do then.
                 let _ = completion_tx.send(());

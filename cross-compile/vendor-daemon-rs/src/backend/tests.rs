@@ -188,24 +188,30 @@ fn test_get_error_commands_with_no_error_yet() {
 }
 
 #[test]
-fn test_unimplemented_known_commands_return_status_error() {
-    let ctx = test_context("unimpl");
+fn test_short_payloads_are_rejected_without_recording() {
+    let ctx = test_context("short-payload");
     let mut backend = Backend::new(ctx.clone());
     // VENC_SET_CFG_PATH is the C no-op: STATUS_OK, no hardware, no payload.
     let (status, payload) = reply_of(backend.handle(&ctx, CMD_VENC_SET_CFG_PATH, &[]));
     assert_eq!(status, STATUS_OK);
     assert!(payload.is_empty());
-    // Commands that reach the handler but are not implemented until later
-    // tasks answer STATUS_ERROR without touching hardware. The VENC push
-    // commands are wired in Task 7 and covered by their own tests.
-    for command in [CMD_OSD_INIT, CMD_ISP_SET_BRIGHTNESS, CMD_AI_OPEN] {
+    // Every implemented command validates its payload length first, so an
+    // empty payload is a protocol rejection: STATUS_ERROR, and the error
+    // cell stays untouched because only failed SDK calls are recorded.
+    for command in [
+        CMD_OSD_INIT,
+        CMD_ISP_SET_BRIGHTNESS,
+        CMD_AI_OPEN,
+        CMD_AENC_OPEN,
+        CMD_AUDIO_START_PUSH,
+        CMD_AUDIO_PLAY,
+    ] {
         assert_eq!(
             reply_of(backend.handle(&ctx, command, &[])).0,
             STATUS_ERROR,
             "command {command}"
         );
     }
-    // Preconditions, not hardware failures: nothing recorded.
     assert!(backend.last_error.is_none());
 }
 

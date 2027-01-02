@@ -11,7 +11,8 @@
 #[cfg(test)]
 mod tests;
 
-use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, PoisonError};
 
 use anyka_sdk::isp::SensorCfg;
 use anyka_sdk::osd::Osd;
@@ -19,16 +20,18 @@ use anyka_sdk::sys::ion::IonPool;
 use anyka_sdk::venc::{EncoderSpec, VencService};
 use anyka_sdk::vi::Vi;
 
-use crate::handlers::{decode, isp, osd, venc, vi};
+use crate::handlers::{audio, decode, isp, osd, venc, vi};
 use crate::object::ObjectTable;
 use crate::protocol::{
-    CMD_GET_ERROR_NO, CMD_GET_ERROR_STR, CMD_ISP_AE_GET_RUN_INFO, CMD_ISP_GET_AE_ATTR,
-    CMD_ISP_GET_AE_LUMA, CMD_ISP_GET_AWB_STAT, CMD_ISP_GET_BLC, CMD_ISP_GET_LUM_FACTOR,
-    CMD_ISP_GET_MWB_ATTR, CMD_ISP_SET_BLC, CMD_ISP_SET_BRIGHTNESS, CMD_ISP_SET_CONTRAST,
-    CMD_ISP_SET_HUE, CMD_ISP_SET_IR_FILTER, CMD_ISP_SET_MWB_ATTR, CMD_ISP_SET_POWER_HZ,
-    CMD_ISP_SET_SATURATION, CMD_ISP_SET_SHARPNESS, CMD_ISP_SET_STYLE_ID, CMD_ISP_SET_WB_TYPE,
-    CMD_ISP_SET_WDR, CMD_OSD_DRAW_STR, CMD_OSD_INIT, CMD_OSD_SET_ENABLE, CMD_OSD_SET_RECT,
-    CMD_OSD_SET_STYLE, CMD_VENC_CANCEL_STREAM, CMD_VENC_CLOSE, CMD_VENC_OPEN,
+    CMD_AENC_CLOSE, CMD_AENC_OPEN, CMD_AENC_SET_ATTR, CMD_AI_CLOSE, CMD_AI_OPEN,
+    CMD_AI_SET_ADC_VOLUME, CMD_AI_SET_ASLC_VOLUME, CMD_AUDIO_PLAY, CMD_AUDIO_START_PUSH,
+    CMD_AUDIO_STOP_PUSH, CMD_GET_ERROR_NO, CMD_GET_ERROR_STR, CMD_ISP_AE_GET_RUN_INFO,
+    CMD_ISP_GET_AE_ATTR, CMD_ISP_GET_AE_LUMA, CMD_ISP_GET_AWB_STAT, CMD_ISP_GET_BLC,
+    CMD_ISP_GET_LUM_FACTOR, CMD_ISP_GET_MWB_ATTR, CMD_ISP_SET_BLC, CMD_ISP_SET_BRIGHTNESS,
+    CMD_ISP_SET_CONTRAST, CMD_ISP_SET_HUE, CMD_ISP_SET_IR_FILTER, CMD_ISP_SET_MWB_ATTR,
+    CMD_ISP_SET_POWER_HZ, CMD_ISP_SET_SATURATION, CMD_ISP_SET_SHARPNESS, CMD_ISP_SET_STYLE_ID,
+    CMD_ISP_SET_WB_TYPE, CMD_ISP_SET_WDR, CMD_OSD_DRAW_STR, CMD_OSD_INIT, CMD_OSD_SET_ENABLE,
+    CMD_OSD_SET_RECT, CMD_OSD_SET_STYLE, CMD_VENC_CANCEL_STREAM, CMD_VENC_CLOSE, CMD_VENC_OPEN,
     CMD_VENC_REQUEST_STREAM, CMD_VENC_SET_CFG_PATH, CMD_VENC_SET_IFRAME, CMD_VENC_SET_RC,
     CMD_VENC_START_PUSH, CMD_VENC_STOP_PUSH, CMD_VI_CAPTURE_OFF, CMD_VI_CAPTURE_ON, CMD_VI_CLOSE,
     CMD_VI_GET_SENSOR_RESOLUTION, CMD_VI_MATCH_SENSOR, CMD_VI_OPEN, CMD_VI_SET_CHANNEL_ATTR,
@@ -49,6 +52,40 @@ pub struct VencSpec {
     pub active_stream: Option<u64>,
 }
 
+/// Capture parameters registered by `CMD_AI_OPEN`.
+///
+/// Bookkeeping only: the SDK `Ai` handle opens with `CMD_AUDIO_START_PUSH`,
+/// which validates the same ranges through `AiConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AiToken {
+    /// Capture rate in Hz.
+    pub sample_rate: u32,
+    /// Sample width in bits; only 16 is accepted.
+    pub sample_bits: u32,
+    /// Channel count, 1 or 2.
+    pub channels: u32,
+}
+
+/// Encoder parameters registered by `CMD_AENC_OPEN`.
+///
+/// Bookkeeping only: the live AAC encoder is created by
+/// `CMD_AUDIO_START_PUSH`, which validates the same parameters through
+/// `AacConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AencToken {
+    /// Encode rate in Hz.
+    pub sample_rate: u32,
+    /// Channel count as sent on the wire, 1 or 2.
+    pub channels: u32,
+    /// Sample width in bits; only 16 is accepted.
+    pub sample_bits: u32,
+    /// The client's encoder type value; the SDK accepts all of them.
+    pub encoder_type: i32,
+    /// The AAC header mode requested by `CMD_AENC_SET_ATTR`, stored as the
+    /// raw wire value (the SDK's live path uses raw AAC frames).
+    pub aac_head: Option<i32>,
+}
+
 /// One live hardware object tracked by token.
 pub enum BackendObject {
     /// A sensor video device opened by `CMD_VI_OPEN`.
@@ -57,6 +94,10 @@ pub enum BackendObject {
     Venc(VencSpec),
     /// An encoder stream handle started by `CMD_VENC_REQUEST_STREAM`.
     Stream(std::sync::Arc<anyka_sdk::venc::VencStream>),
+    /// Capture parameters registered by `CMD_AI_OPEN`.
+    Ai(AiToken),
+    /// Encoder parameters registered by `CMD_AENC_OPEN`.
+    Aenc(AencToken),
 }
 
 /// The daemon-maintained last error, served by `CMD_GET_ERROR_NO`/`_STR`.
@@ -90,6 +131,10 @@ pub struct Backend {
     pub(crate) stream_owners: Vec<(u64, u64)>,
     /// The video push workers and their join policy (Task 7).
     pub(crate) push: PushManager,
+    /// The one-clip-at-a-time guard for `CMD_AUDIO_PLAY`: claimed by the
+    /// handler before the worker spawns, cleared last by the worker on
+    /// every exit path.
+    pub(crate) sound_busy: Arc<AtomicBool>,
     pub(crate) last_error: Option<LastError>,
 }
 
@@ -113,6 +158,7 @@ impl Backend {
             venc_service: None,
             stream_owners: Vec::new(),
             push: PushManager::new(ctx.ring.clone(), ctx.frames.clone()),
+            sound_busy: Arc::new(AtomicBool::new(false)),
             last_error: None,
         }
     }
@@ -131,7 +177,7 @@ impl Backend {
 }
 
 impl CommandHandler for Backend {
-    fn handle(&mut self, _ctx: &CommandContext, command: i32, payload: &[u8]) -> CommandOutcome {
+    fn handle(&mut self, ctx: &CommandContext, command: i32, payload: &[u8]) -> CommandOutcome {
         match command {
             CMD_VI_MATCH_SENSOR => vi::match_sensor(self, payload),
             CMD_VI_OPEN => vi::open(self, payload),
@@ -174,6 +220,15 @@ impl CommandHandler for Backend {
             CMD_VENC_CANCEL_STREAM => venc::cancel_stream(self, payload),
             CMD_VENC_START_PUSH => venc::start_push(self, payload),
             CMD_VENC_STOP_PUSH => venc::stop_push(self, payload),
+            CMD_AI_OPEN => audio::ai_open(self, payload),
+            CMD_AI_CLOSE => audio::ai_close(self, payload),
+            CMD_AI_SET_ADC_VOLUME | CMD_AI_SET_ASLC_VOLUME => audio::volume_noop(self, payload),
+            CMD_AENC_OPEN => audio::aenc_open(self, payload),
+            CMD_AENC_CLOSE => audio::aenc_close(self, payload),
+            CMD_AENC_SET_ATTR => audio::aenc_set_attr(self, payload),
+            CMD_AUDIO_START_PUSH => audio::start_push(self, ctx, payload),
+            CMD_AUDIO_STOP_PUSH => audio::stop_push(self, payload),
+            CMD_AUDIO_PLAY => audio::play(self, payload),
             CMD_GET_ERROR_NO => CommandOutcome::Reply {
                 status: STATUS_OK,
                 payload: decode::error_no_payload(
@@ -202,10 +257,12 @@ impl CommandHandler for Backend {
             // the sockets keep their paths for the next generation.
             ServerExit::Crash => sys::exit_now(1),
             // CleanShutdown: stop the push workers before the core tears
-            // the ring down, then detach the encoder service without joining
-            // (the process is exiting; a hung worker must not block it).
-            // A wedged worker keeps writing through the ring mapping, so
-            // exit hard instead of letting ring Drop unmap under it.
+            // the ring down — stop-all covers the audio slot too, and the
+            // audio worker tears its chain down after the join — then
+            // detach the encoder service without joining (the process is
+            // exiting; a hung worker must not block it). A wedged worker
+            // keeps writing through the ring mapping, so exit hard instead
+            // of letting ring Drop unmap under it.
             ServerExit::CleanShutdown => {
                 if let Err(err) = self.push.stop_all() {
                     crate::logging::init().error(&format!("push worker stop failed: {err}"));

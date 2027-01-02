@@ -502,8 +502,8 @@ pub(crate) fn start_push(backend: &mut Backend, payload: &[u8]) -> CommandOutcom
     let Some(stream_id) = decode::u32_at(payload, 8) else {
         return error_reply();
     };
-    // Audio push (slot 2) arrives with Task 10's audio worker; only main
-    // and sub have video workers here.
+    // Audio push rides its own CMD_AUDIO_START_PUSH; this command covers
+    // the two video streams only.
     if !matches!(stream_id, STREAM_MAIN | STREAM_SUB) {
         return error_reply();
     }
@@ -553,8 +553,8 @@ pub(crate) fn stop_push(backend: &mut Backend, payload: &[u8]) -> CommandOutcome
             Err(_) => error_reply(),
         }
     } else {
-        // Stop-all; the audio chain teardown C performs here arrives with
-        // Task 10's audio worker.
+        // Stop-all covers the audio slot too; the audio worker tears its
+        // chain down after the join.
         match backend.push.stop_all() {
             Ok(()) => ok_reply(),
             Err(_) => error_reply(),

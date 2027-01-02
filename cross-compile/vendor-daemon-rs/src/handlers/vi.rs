@@ -19,8 +19,9 @@ use crate::backend::{Backend, BackendObject};
 use crate::handlers::decode;
 use crate::object::ObjectKind;
 use crate::protocol::{
-    CMD_VI_GET_SENSOR_RESOLUTION, CMD_VI_MATCH_SENSOR, CMD_VI_OPEN, CMD_VI_SET_CHANNEL_ATTR,
-    CMD_VI_SET_FLIP_MIRROR, STATUS_ERROR, STATUS_OK, VD_STATUS_STALE_EPOCH,
+    CMD_VI_CLOSE, CMD_VI_GET_SENSOR_RESOLUTION, CMD_VI_MATCH_SENSOR, CMD_VI_OPEN,
+    CMD_VI_SET_CHANNEL_ATTR, CMD_VI_SET_FLIP_MIRROR, STATUS_ERROR, STATUS_OK,
+    VD_STATUS_STALE_EPOCH,
 };
 use crate::server::CommandOutcome;
 
@@ -155,6 +156,24 @@ pub(crate) fn close(backend: &mut Backend, payload: &[u8]) -> CommandOutcome {
     };
     if backend.objects.resolve(token, ObjectKind::Vi).is_err() {
         return stale_reply();
+    }
+    // VI_CLOSE first stops the dependent push/OSD/VENC state: the push
+    // workers write through the ring and the encoder service owns capture
+    // threads bound to this VI handle, so both must be down before the last
+    // VI clone closes the device. A failed stop may leave a worker alive
+    // (join-pending or timed out), so the close aborts and the token stays
+    // tracked — C keeps the object on a failed ak_vi_close for the same
+    // reason.
+    if let Err(err) = backend.push.stop_all() {
+        backend.record_error(CMD_VI_CLOSE, &err);
+        return error_reply();
+    }
+    // stop() joins both encoder threads before returning, so a failure here
+    // only reports a worker problem; the hardware is already quiescent.
+    if let Some(mut service) = backend.venc_service.take()
+        && let Err(err) = service.stop()
+    {
+        backend.record_error(CMD_VI_CLOSE, &err);
     }
     backend.osd = None;
     match backend.objects.unregister(token, ObjectKind::Vi) {
