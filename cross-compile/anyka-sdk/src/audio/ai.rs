@@ -367,6 +367,10 @@ impl Ai {
             return Ok(());
         }
         self.port.set_sources(self.config.source.source_value())?;
+        // The source is live even if device selection fails below; record that
+        // routing is incomplete so the next call re-sends both ioctls.
+        self.applied_source = None;
+        self.routing_incomplete = true;
         self.port.set_device(self.config.source.device_value())?;
         self.applied_source = Some(self.config.source);
         self.routing_incomplete = false;
@@ -375,19 +379,29 @@ impl Ai {
 
     /// Read one full driver period, retrying partial counts.
     fn fill_period(&mut self) -> Result<(), AudioError> {
-        let mut buf = [0u8; PERIOD_BYTES];
         let mut filled = 0;
         while filled < PERIOD_BYTES {
-            let read = self.port.read(&mut buf[filled..])?;
-            if read == 0 {
-                return Err(AudioError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "PCM capture device returned no data",
-                )));
+            let start = self.pending.len();
+            let want = PERIOD_BYTES - filled;
+            self.pending.resize(start + want, 0);
+            match self.port.read(&mut self.pending[start..]) {
+                Ok(0) => {
+                    self.pending.truncate(start);
+                    return Err(AudioError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "PCM capture device returned no data",
+                    )));
+                }
+                Ok(read) => {
+                    self.pending.truncate(start + read);
+                    filled += read;
+                }
+                Err(error) => {
+                    self.pending.truncate(start);
+                    return Err(AudioError::Io(error));
+                }
             }
-            filled += read;
         }
-        self.pending.extend_from_slice(&buf);
         Ok(())
     }
 

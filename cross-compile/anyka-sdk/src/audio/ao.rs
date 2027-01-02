@@ -195,10 +195,9 @@ impl Ao {
     /// Write interleaved 16-bit PCM, converting to stereo and chunking the
     /// driver output to 4096 bytes per write.
     ///
-    /// Callers should pass reasonably small chunks (the probe uses 2048 input
-    /// bytes per call). A single call larger than the 48 KiB driver ring relies
-    /// on the driver draining while bytes are written, because this method only
-    /// polls and resumes playback after every byte has been handed over.
+    /// After each internal 4096-byte chunk it polls the play status (and
+    /// resumes the DAC when required) before writing the next chunk, so a large
+    /// input cannot fill the driver ring before playback has started.
     ///
     /// # Errors
     ///
@@ -217,7 +216,6 @@ impl Ao {
         } else {
             STEREO_CHUNK_SAMPLES
         };
-        let mut total_out = 0usize;
         let mut start = 0;
         while start < pcm.len() {
             let end = (start + chunk_samples).min(pcm.len());
@@ -241,13 +239,12 @@ impl Ao {
                 }
                 written += count;
             }
-            total_out += written;
+            // Poll after each chunk so a large write can start draining before
+            // it fills the driver ring; keep the vendor poll-before-count order.
+            self.poll_play_status()?;
+            self.data_sent += written as u64;
             start = end;
         }
-        // The vendor polls the driver status before counting the bytes it
-        // just handed over; keep that order.
-        self.poll_play_status()?;
-        self.data_sent += total_out as u64;
         Ok(())
     }
 

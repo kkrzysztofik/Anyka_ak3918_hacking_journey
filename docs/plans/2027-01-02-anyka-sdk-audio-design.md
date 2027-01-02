@@ -100,8 +100,13 @@ hardware validation covers the reset path.
   is in 1..10 ms, use `previous + interval`; otherwise use the computed value.
   This returns the end-of-frame timestamp matching `ak_ai_get_frame`.
 - The vendor capture thread drops the first 360 ms of samples. That is startup
-  policy, not an ioctl requirement, and is not ported; callers can call
-  `clear_buffer` before `start` or discard startup frames.
+  policy, not an ioctl requirement, and is not ported into `Ai`; callers feeding
+  a live stream or quality check must discard roughly 360 ms of PCM after
+  `Ai::start` (as `audio_probe capture` does). `clear_buffer` before `start`
+  only removes queued pre-start data and does not remove settling samples.
+- Each driver read is appended to the pending byte stream immediately. If a
+  read errors or returns zero, bytes already read for the current period remain
+  buffered for the next call; a zero read is reported as `UnexpectedEof`.
 
 ### AO format and playback status
 
@@ -113,9 +118,11 @@ hardware validation covers the reset path.
   nonzero in Ready calls `IOC_RESUME` and enters Playing; inactive Ready with
   fewer than 4096 bytes sent enters DataNotEnough; inactive Playing becomes
   Finished; Finished or DataNotEnough with an active driver resumes and becomes
-  Playing. `write_pcm` polls status once after all bytes are written and only
-  then adds the stereo byte count to the sent total, mirroring
-  `pcm_dac_write`. `PlayStatus` exposes Ready, DataNotEnough, Playing, and
+  Playing. `write_pcm` polls status after each internal 4096-byte chunk and only
+  then adds that chunk's stereo byte count to the sent total. This keeps the
+  vendor poll-before-count order while letting a large write start playback
+  before it fills the driver ring. `PlayStatus` exposes Ready, DataNotEnough,
+  Playing, and
   Finished; the vendor `Reserved` value is never returned.
 - A short clip below the 4096-byte threshold may stay in DataNotEnough; callers
   must send enough data or use a clip above the threshold. `write_pcm` rejects
@@ -191,17 +198,23 @@ audio_probe stress <rate> <channels> <cycles>
   the AAC frame interval (`1024 * 1000 / rate` ms), discards the first 360 ms of
   PCM to match the vendor wrapper's startup policy, encodes live PCM with
   `AacEncoder` in ADTS mode, and flushes on finish. It writes the ADTS file and
-  prints a frame/byte/encode-time summary including `startup_drop_ms=360`.
-- `play` reads a raw s16le PCM file, sends it in 2048-byte chunks, opens AO with the given
-  rate/channel count, enables the speaker, sets volume, clears the buffer,
+  prints a frame/byte/encode-time summary including `startup_drop_ms=360`. A
+  capture that yields no PCM after the drop is an error.
+- `play` reads a raw s16le PCM file (bounded to 4 MiB), rejects empty, unaligned,
+  or too-short clips that cannot reach the 4096-byte AO threshold, sends it in
+  2048-byte chunks, opens AO with the given rate/channel count, enables the
+  speaker, and then sets volume, clears the buffer, and enables the amplifier
+  inside a closure so `set_speaker(false)` is attempted on every exit path. It
   duplicates mono through `Ao`, calls `notice_frame_end`, and polls
-  `play_status` every 10 ms until Finished with a 30 s watchdog. It prints
-  expected and elapsed milliseconds. Like `sound_worker`, it writes ASCII `0` to
+  `play_status` every 10 ms until Finished with a 30 s watchdog checked while
+  feeding and draining. It prints expected and elapsed milliseconds. Like
+  `sound_worker`, it writes ASCII `0` to
   `/sys/user-gpio/SPK_PA` (active-high shutdown) before playback and never
   restores it high; this board GPIO policy stays in the probe/daemon, not the SDK.
 - `stress` repeats AI open/source/start/read/stop/drop and AO open/play a 250 ms
   tone/drain/drop several times and prints `/proc/self/fd` count and `VmRSS`
-  before and after; the speaker path is turned off on every exit path. The tone is
+  before and after; the speaker path is turned off on every exit path, and a
+  capture timeout fails the stress run instead of reporting success. The tone is
   longer than the 4096-byte threshold so the status machine can reach Finished.
 - Probe errors print to stderr and exit nonzero. The probe does not touch the
   camera network or delete files; it only creates/overwrites the requested AAC

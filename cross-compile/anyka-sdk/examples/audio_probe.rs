@@ -30,6 +30,10 @@ const SPK_PA_PATH: &str = "/sys/user-gpio/SPK_PA";
 const PLAY_CHUNK_BYTES: usize = 2048;
 /// The vendor AI wrapper discards the first 360 ms of each capture session.
 const CAPTURE_DROP_MS: u64 = 360;
+/// Keep the probe's clip allocation well inside the 24 MB target budget.
+const MAX_CLIP_BYTES: u64 = 4 * 1024 * 1024;
+/// AO needs at least its 4096-byte driver threshold before it can finish.
+const MIN_OUTPUT_BYTES: usize = 4096;
 const STRESS_TONE_MS: u64 = 250;
 const STRESS_TONE_HZ: f64 = 440.0;
 const PLAY_WATCHDOG: Duration = Duration::from_secs(30);
@@ -63,6 +67,10 @@ where
     value
         .parse::<T>()
         .map_err(|_| invalid_input(format!("{what} must be a number, got {value}")).into())
+}
+
+fn timed_out(message: &'static str) -> Box<dyn Error> {
+    Box::new(io::Error::new(io::ErrorKind::TimedOut, message))
 }
 
 /// Enable the speaker amplifier. The board amp is active-low only; writing
@@ -143,6 +151,13 @@ fn capture(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         }
     }
     ai.stop()?;
+    if pcm_samples == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "capture produced no PCM after startup discard",
+        )
+        .into());
+    }
     let started = Instant::now();
     let tail = encoder.finish()?;
     encode_ms += started.elapsed().as_millis();
@@ -171,8 +186,14 @@ fn play(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         return Err(invalid_input("channels must be 1 or 2").into());
     }
 
-    let mut data = Vec::new();
-    File::open(&input)?.read_to_end(&mut data)?;
+    let handle = File::open(&input)?;
+    let declared = handle.metadata()?.len();
+    let mut data = Vec::with_capacity(declared.min(MAX_CLIP_BYTES) as usize);
+    let mut limited = handle.take(MAX_CLIP_BYTES + 1);
+    limited.read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_CLIP_BYTES {
+        return Err(invalid_input(format!("input clip exceeds {MAX_CLIP_BYTES} bytes")).into());
+    }
     let channels_usize = usize::from(channels);
     if data.is_empty()
         || !data.len().is_multiple_of(2)
@@ -183,19 +204,22 @@ fn play(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
+    let bytes_out = data.len() / channels_usize * 2;
+    if bytes_out < MIN_OUTPUT_BYTES {
+        return Err(invalid_input("input must produce at least 4096 stereo output bytes").into());
+    }
 
     let mut ao = Ao::open(AoConfig::new(rate, channels))?;
     ao.set_speaker(true)?;
-    ao.set_volume(volume)?;
-    ao.clear_buffer()?;
-    if let Err(error) = enable_amplifier() {
-        let _ = ao.set_speaker(false);
-        return Err(error);
-    }
-
     let play_start = Instant::now();
     let outcome = (|| -> Result<(), Box<dyn Error>> {
+        ao.set_volume(volume)?;
+        ao.clear_buffer()?;
+        enable_amplifier()?;
         for chunk in data.chunks(PLAY_CHUNK_BYTES) {
+            if play_start.elapsed() >= PLAY_WATCHDOG {
+                return Err(timed_out("playback did not finish within 30 s"));
+            }
             let samples: Vec<i16> = chunk
                 .chunks_exact(2)
                 .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
@@ -205,11 +229,7 @@ fn play(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         ao.notice_frame_end()?;
         loop {
             if play_start.elapsed() >= PLAY_WATCHDOG {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "playback did not finish within 30 s",
-                )
-                .into());
+                return Err(timed_out("playback did not finish within 30 s"));
             }
             if ao.play_status()? == PlayStatus::Finished {
                 break;
@@ -226,7 +246,6 @@ fn play(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let elapsed_ms = play_start.elapsed().as_millis();
     let sample_frames = data.len() / (2 * channels_usize);
     let expected_ms = sample_frames as u128 * 1000 / u128::from(rate);
-    let bytes_out = data.len() / channels_usize * 2;
     println!(
         "play: rate={rate} channels={channels} expected_ms={expected_ms} elapsed_ms={elapsed_ms} status=FINISHED bytes_out={bytes_out} path={}",
         input.display(),
@@ -256,7 +275,10 @@ fn stress(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         ai.clear_buffer()?;
         ai.start()?;
         match ai.read_frame(Some(Duration::from_secs(1))) {
-            Ok(_) | Err(AudioError::Timeout) => {}
+            Ok(_) => {}
+            Err(AudioError::Timeout) => {
+                return Err(timed_out("stress capture produced no frame within 1 s"));
+            }
             Err(error) => return Err(error.into()),
         }
         ai.stop()?;
@@ -286,11 +308,7 @@ fn stress(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             let cycle_start = Instant::now();
             loop {
                 if cycle_start.elapsed() >= PLAY_WATCHDOG {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "stress playback did not finish within 30 s",
-                    )
-                    .into());
+                    return Err(timed_out("stress playback did not finish within 30 s"));
                 }
                 if ao.play_status()? == PlayStatus::Finished {
                     break;

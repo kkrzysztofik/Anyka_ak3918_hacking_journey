@@ -15,6 +15,7 @@ struct FakeState {
     read_chunk: usize,
     timers: Vec<u64>,
     fail_device_once: bool,
+    fail_read_after: Option<usize>,
 }
 
 /// Lock helper tolerant of poisoned state in tests.
@@ -33,6 +34,7 @@ impl FakeState {
             read_chunk: usize::MAX,
             timers: Vec::new(),
             fail_device_once: false,
+            fail_read_after: None,
         }
     }
 }
@@ -150,6 +152,14 @@ impl PcmPort for FakePort {
 
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut state = lock(&self.state);
+        if let Some(0) = state.fail_read_after {
+            state.fail_read_after = None;
+            state.log.push("read:error".into());
+            return Err(io::Error::other("read failed"));
+        }
+        if let Some(remaining) = state.fail_read_after {
+            state.fail_read_after = Some(remaining - 1);
+        }
         let take = buf.len().min(state.read_chunk).min(state.data.len());
         let out = state.data.drain(..take).collect::<Vec<u8>>();
         state.log.push(format!("read:{take}"));
@@ -273,7 +283,10 @@ fn test_ai_start_accepts_clock_deviation() {
     lock(&state).features.actual_rate = 8012;
     let mut ai = ai_with(&state, config(8000, 1, 100));
     ai.start().expect("start with 12 Hz clock offset");
-    assert!(ai.read_frame(Some(Duration::ZERO)).is_err());
+    assert!(matches!(
+        ai.read_frame(Some(Duration::ZERO)),
+        Err(AudioError::Timeout)
+    ));
 }
 
 #[test]
@@ -532,6 +545,43 @@ fn test_ai_unmute_device_failure_retries_routing() {
         &lock(&state).log[..],
         ["set_sources:2", "set_device:1", "set_gain:0"].map(String::from)
     );
+}
+
+#[test]
+fn test_ai_set_source_device_failure_restores_previous_source() {
+    let state = Arc::new(Mutex::new(FakeState::new()));
+    let mut ai = ai_with(&state, config(8000, 1, 100));
+    ai.set_source(InputSource::Mic).expect("mic");
+    lock(&state).fail_device_once = true;
+    assert!(matches!(
+        ai.set_source(InputSource::LineIn),
+        Err(AudioError::Io(_))
+    ));
+    lock(&state).log.clear();
+    ai.set_source(InputSource::Mic).expect("restore mic");
+    assert_eq!(
+        &lock(&state).log[..],
+        ["set_sources:2", "set_device:1"].map(String::from)
+    );
+}
+
+#[test]
+fn test_ai_read_error_retains_partial_period() {
+    let state = Arc::new(Mutex::new(FakeState::new()));
+    lock(&state).features.actual_rate = 8_000;
+    lock(&state).data = mono_samples(0..2048);
+    lock(&state).read_chunk = 1000;
+    lock(&state).fail_read_after = Some(1);
+    let mut ai = ai_with(&state, config(8000, 1, 100));
+    ai.start().expect("start");
+    assert!(matches!(
+        ai.read_frame(Some(Duration::ZERO)),
+        Err(AudioError::Io(_))
+    ));
+    let frame = ai
+        .read_frame(Some(Duration::from_millis(50)))
+        .expect("frame after retained partial read");
+    assert_eq!(frame.data, (0..800).collect::<Vec<i16>>());
 }
 
 #[test]

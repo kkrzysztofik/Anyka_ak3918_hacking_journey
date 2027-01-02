@@ -555,6 +555,33 @@ fn test_ao_unmute_device_failure_retries_routing() {
 }
 
 #[test]
+fn test_ao_write_pcm_polls_and_resumes_between_chunks() {
+    let state = Arc::new(Mutex::new(FakeState::new()));
+    lock(&state).features.actual_rate = 8_000;
+    lock(&state).status_values = vec![1, 1];
+    let input: Vec<i16> = (0..2048).collect();
+    let mut ao = make_ao(
+        FakePort {
+            state: Arc::clone(&state),
+        },
+        config(8000, 1),
+    );
+    ao.write_pcm(&input).expect("write");
+    assert_eq!(
+        &lock(&state).log[6..],
+        [
+            "write:4096",
+            "status",
+            "resume:null",
+            "write:4096",
+            "status"
+        ]
+        .map(String::from)
+    );
+    assert_eq!(ao.data_sent, 8192);
+}
+
+#[test]
 fn test_ao_is_send() {
     assert_send::<Ao>();
 }
