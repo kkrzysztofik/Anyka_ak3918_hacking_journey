@@ -83,8 +83,11 @@ fn capture(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let mut aac_config = AacConfig::new(rate, channels)?;
     aac_config.header_mode = AacHeaderMode::Adts;
     let mut encoder = AacEncoder::new(aac_config)?;
-    let frame_interval_ms = u16::try_from(1024_u64 * 1000 / u64::from(rate))
-        .map_err(|_| invalid_input(format!("rate {rate} leaves no room for a 1024-sample frame")))?;
+    let frame_interval_ms = u16::try_from(1024_u64 * 1000 / u64::from(rate)).map_err(|_| {
+        invalid_input(format!(
+            "rate {rate} leaves no room for a 1024-sample frame"
+        ))
+    })?;
     let mut ai_config = AiConfig::new(rate, channels);
     ai_config.frame_interval_ms = frame_interval_ms;
 
@@ -144,6 +147,9 @@ fn play(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let channels: u8 = parse_arg(&args[1], "channels")?;
     let volume: u8 = parse_arg(&args[2], "volume")?;
     let input = PathBuf::from(&args[3]);
+    if !(1..=2).contains(&channels) {
+        return Err(invalid_input("channels must be 1 or 2").into());
+    }
 
     let mut data = Vec::new();
     File::open(&input)?.read_to_end(&mut data)?;
@@ -152,16 +158,20 @@ fn play(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         || !data.len().is_multiple_of(2)
         || !data.len().is_multiple_of(2 * channels_usize)
     {
-        return Err(
-            invalid_input("input must be non-empty with a byte length divisible by 2 * channels").into(),
-        );
+        return Err(invalid_input(
+            "input must be non-empty with a byte length divisible by 2 * channels",
+        )
+        .into());
     }
 
     let mut ao = Ao::open(AoConfig::new(rate, channels))?;
     ao.set_speaker(true)?;
     ao.set_volume(volume)?;
     ao.clear_buffer()?;
-    enable_amplifier()?;
+    if let Err(error) = enable_amplifier() {
+        let _ = ao.set_speaker(false);
+        return Err(error);
+    }
 
     let play_start = Instant::now();
     let outcome = (|| -> Result<(), Box<dyn Error>> {
@@ -188,7 +198,8 @@ fn play(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         }
         Ok(())
     })();
-    // Best effort: never leave the amplifier enabled on the error path.
+    // Best effort: turn the speaker path off; the board amplifier stays
+    // enabled (low) by design and is never restored high.
     let _ = ao.set_speaker(false);
     outcome?;
 
@@ -295,5 +306,9 @@ fn vm_rss_kb() -> Result<u64, Box<dyn Error>> {
             return Ok(kb.parse()?);
         }
     }
-    Err(io::Error::new(io::ErrorKind::NotFound, "VmRSS missing from /proc/self/status").into())
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "VmRSS missing from /proc/self/status",
+    )
+    .into())
 }

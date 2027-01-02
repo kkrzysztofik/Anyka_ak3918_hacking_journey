@@ -33,7 +33,9 @@ impl FakeState {
 
 /// Lock helper tolerant of poisoned state in tests.
 fn lock(state: &Arc<Mutex<FakeState>>) -> std::sync::MutexGuard<'_, FakeState> {
-    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Fake [`PcmPort`] that records calls and scripts driver responses.
@@ -145,10 +147,7 @@ impl PcmPort for FakePort {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut state = lock(&self.state);
         if state.fail_write {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "write failed",
-            ));
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "write failed"));
         }
         let take = buf.len().min(state.write_chunk);
         state.written.extend_from_slice(&buf[..take]);
@@ -187,10 +186,7 @@ fn test_ao_config_rejects_invalid_values() {
 #[test]
 fn test_ao_owner_is_exclusive() {
     let owner = AoOwner::claim().expect("first claim");
-    assert!(matches!(
-        AoOwner::claim(),
-        Err(AudioError::AoAlreadyOpen),
-    ));
+    assert!(matches!(AoOwner::claim(), Err(AudioError::AoAlreadyOpen),));
     drop(owner);
     drop(AoOwner::claim().expect("claim after drop"));
 }
@@ -199,7 +195,12 @@ fn test_ao_owner_is_exclusive() {
 fn test_ao_write_pcm_configures_lazily_and_duplicates_mono() {
     let state = Arc::new(Mutex::new(FakeState::new()));
     lock(&state).features.actual_rate = 8_000;
-    let mut ao = make_ao(FakePort { state: Arc::clone(&state) }, config(8_000, 1));
+    let mut ao = make_ao(
+        FakePort {
+            state: Arc::clone(&state),
+        },
+        config(8_000, 1),
+    );
     ao.write_pcm(&[1, 2, 3]).expect("write");
     assert_eq!(
         &lock(&state).log[..],
@@ -215,18 +216,12 @@ fn test_ao_write_pcm_configures_lazily_and_duplicates_mono() {
         ]
     );
     // Mono 1,2,3 duplicated to L/R: 6,4,6,2,4,6 little endian.
-    assert_eq!(
-        lock(&state).written,
-        [1, 0, 1, 0, 2, 0, 2, 0, 3, 0, 3, 0],
-    );
+    assert_eq!(lock(&state).written, [1, 0, 1, 0, 2, 0, 2, 0, 3, 0, 3, 0],);
     // First poll with zero sent bytes leaves DataNotEnough.
     assert_eq!(ao.play_status().expect("status"), PlayStatus::DataNotEnough);
     // A second write does not reconfigure.
     ao.write_pcm(&[4]).expect("second write");
-    assert_eq!(
-        &lock(&state).log[8..],
-        ["status", "write:4", "status"],
-    );
+    assert_eq!(&lock(&state).log[8..], ["status", "write:4", "status"],);
     assert_eq!(
         lock(&state).written,
         [1, 0, 1, 0, 2, 0, 2, 0, 3, 0, 3, 0, 4, 0, 4, 0],
@@ -237,13 +232,15 @@ fn test_ao_write_pcm_configures_lazily_and_duplicates_mono() {
 fn test_ao_write_pcm_stereo_passthrough_and_alignment() {
     let state = Arc::new(Mutex::new(FakeState::new()));
     lock(&state).features.actual_rate = 8_000;
-    let mut ao = make_ao(FakePort { state: Arc::clone(&state) }, config(8_000, 2));
+    let mut ao = make_ao(
+        FakePort {
+            state: Arc::clone(&state),
+        },
+        config(8_000, 2),
+    );
     ao.write_pcm(&[1, 2, 3, 4]).expect("write");
     assert_eq!(lock(&state).written, [1, 0, 2, 0, 3, 0, 4, 0]);
-    assert!(matches!(
-        ao.write_pcm(&[]),
-        Err(AudioError::InvalidPcm),
-    ));
+    assert!(matches!(ao.write_pcm(&[]), Err(AudioError::InvalidPcm),));
     assert!(matches!(
         ao.write_pcm(&[1, 2, 3]),
         Err(AudioError::InvalidPcm),
@@ -256,7 +253,12 @@ fn test_ao_write_pcm_chunks_output_and_retries_partial_writes() {
     lock(&state).features.actual_rate = 8_000;
     lock(&state).write_chunk = 1_000;
     let input: Vec<i16> = (0..3_000).collect();
-    let mut ao = make_ao(FakePort { state: Arc::clone(&state) }, config(8_000, 1));
+    let mut ao = make_ao(
+        FakePort {
+            state: Arc::clone(&state),
+        },
+        config(8_000, 1),
+    );
     ao.write_pcm(&input).expect("write");
     let writes: Vec<usize> = lock(&state)
         .log
@@ -278,7 +280,12 @@ fn test_ao_write_pcm_chunks_output_and_retries_partial_writes() {
 fn test_ao_muted_first_write_skips_source() {
     let state = Arc::new(Mutex::new(FakeState::new()));
     lock(&state).features.actual_rate = 8_000;
-    let mut ao = make_ao(FakePort { state: Arc::clone(&state) }, config(8_000, 1));
+    let mut ao = make_ao(
+        FakePort {
+            state: Arc::clone(&state),
+        },
+        config(8_000, 1),
+    );
     ao.set_volume(0).expect("mute");
     ao.write_pcm(&[7]).expect("write");
     assert_eq!(
@@ -299,7 +306,12 @@ fn test_ao_muted_first_write_skips_source() {
 #[test]
 fn test_ao_set_volume_mutes_and_restores() {
     let state = Arc::new(Mutex::new(FakeState::new()));
-    let mut ao = make_ao(FakePort { state: Arc::clone(&state) }, config(8_000, 1));
+    let mut ao = make_ao(
+        FakePort {
+            state: Arc::clone(&state),
+        },
+        config(8_000, 1),
+    );
     ao.set_volume(3).expect("volume");
     assert_eq!(lock(&state).log, ["set_gain:2"].map(String::from));
     ao.set_volume(0).expect("mute");
@@ -320,7 +332,12 @@ fn test_ao_set_volume_mutes_and_restores() {
 #[test]
 fn test_ao_controls_send_speaker_reset_and_notice_end() {
     let state = Arc::new(Mutex::new(FakeState::new()));
-    let mut ao = make_ao(FakePort { state: Arc::clone(&state) }, config(8_000, 1));
+    let mut ao = make_ao(
+        FakePort {
+            state: Arc::clone(&state),
+        },
+        config(8_000, 1),
+    );
     ao.set_speaker(true).expect("speaker on");
     ao.set_speaker(false).expect("speaker off");
     ao.clear_buffer().expect("reset");
@@ -335,16 +352,29 @@ fn test_ao_controls_send_speaker_reset_and_notice_end() {
 fn test_ao_play_status_ready_to_playing() {
     let state = Arc::new(Mutex::new(FakeState::new()));
     lock(&state).status_values = vec![1];
-    let mut ao = make_ao(FakePort { state: Arc::clone(&state) }, config(8_000, 1));
+    let mut ao = make_ao(
+        FakePort {
+            state: Arc::clone(&state),
+        },
+        config(8_000, 1),
+    );
     assert_eq!(ao.play_status().expect("status"), PlayStatus::Playing);
-    assert_eq!(&lock(&state).log[..], ["status", "resume:null"].map(String::from));
+    assert_eq!(
+        &lock(&state).log[..],
+        ["status", "resume:null"].map(String::from)
+    );
 }
 
 #[test]
 fn test_ao_play_status_reaches_finished_and_resumes() {
     let state = Arc::new(Mutex::new(FakeState::new()));
     lock(&state).status_values = vec![1, 0, 1];
-    let mut ao = make_ao(FakePort { state: Arc::clone(&state) }, config(8_000, 1));
+    let mut ao = make_ao(
+        FakePort {
+            state: Arc::clone(&state),
+        },
+        config(8_000, 1),
+    );
     assert_eq!(ao.play_status().expect("status"), PlayStatus::Playing);
     assert_eq!(ao.play_status().expect("status"), PlayStatus::Finished);
     assert_eq!(ao.play_status().expect("status"), PlayStatus::Playing);
@@ -358,8 +388,16 @@ fn test_ao_play_status_reaches_finished_and_resumes() {
     // DataNotEnough also resumes when the driver turns active again.
     let state2 = Arc::new(Mutex::new(FakeState::new()));
     lock(&state2).status_values = vec![0, 1];
-    let mut ao2 = make_ao(FakePort { state: Arc::clone(&state2) }, config(8_000, 1));
-    assert_eq!(ao2.play_status().expect("status"), PlayStatus::DataNotEnough);
+    let mut ao2 = make_ao(
+        FakePort {
+            state: Arc::clone(&state2),
+        },
+        config(8_000, 1),
+    );
+    assert_eq!(
+        ao2.play_status().expect("status"),
+        PlayStatus::DataNotEnough
+    );
     assert_eq!(ao2.play_status().expect("status"), PlayStatus::Playing);
 }
 
@@ -368,14 +406,24 @@ fn test_ao_play_status_short_data_not_enough() {
     // Ready + inactive + fewer than 4096 sent bytes -> DataNotEnough.
     let state = Arc::new(Mutex::new(FakeState::new()));
     lock(&state).status_values = vec![0];
-    let mut ao = make_ao(FakePort { state: Arc::clone(&state) }, config(8_000, 1));
+    let mut ao = make_ao(
+        FakePort {
+            state: Arc::clone(&state),
+        },
+        config(8_000, 1),
+    );
     assert_eq!(ao.play_status().expect("status"), PlayStatus::DataNotEnough);
 
     // Ready + inactive + enough sent bytes stays Ready (white-box: seed the
     // count; the public write path polls before it adds bytes).
     let state2 = Arc::new(Mutex::new(FakeState::new()));
     lock(&state2).status_values = vec![0];
-    let mut ao2 = make_ao(FakePort { state: Arc::clone(&state2) }, config(8_000, 1));
+    let mut ao2 = make_ao(
+        FakePort {
+            state: Arc::clone(&state2),
+        },
+        config(8_000, 1),
+    );
     ao2.data_sent = 4_096;
     assert_eq!(ao2.play_status().expect("status"), PlayStatus::Ready);
     assert_eq!(&lock(&state2).log[..], ["status"].map(String::from));
@@ -385,7 +433,12 @@ fn test_ao_play_status_short_data_not_enough() {
 fn test_ao_rate_mismatch_fails_before_writing() {
     let state = Arc::new(Mutex::new(FakeState::new()));
     lock(&state).features.actual_rate = 16_000;
-    let mut ao = make_ao(FakePort { state: Arc::clone(&state) }, config(8_000, 1));
+    let mut ao = make_ao(
+        FakePort {
+            state: Arc::clone(&state),
+        },
+        config(8_000, 1),
+    );
     assert!(matches!(
         ao.write_pcm(&[1]),
         Err(AudioError::RateMismatch {
@@ -406,7 +459,12 @@ fn test_ao_write_failure_is_reported() {
     let state = Arc::new(Mutex::new(FakeState::new()));
     lock(&state).features.actual_rate = 8_000;
     lock(&state).fail_write = true;
-    let mut ao = make_ao(FakePort { state: Arc::clone(&state) }, config(8_000, 1));
+    let mut ao = make_ao(
+        FakePort {
+            state: Arc::clone(&state),
+        },
+        config(8_000, 1),
+    );
     assert!(matches!(ao.write_pcm(&[1, 2]), Err(AudioError::Io(_))));
     assert!(lock(&state).written.is_empty());
     // A failed write must not count toward the sent bytes.

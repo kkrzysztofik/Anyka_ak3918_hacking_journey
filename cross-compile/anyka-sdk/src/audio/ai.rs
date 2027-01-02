@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::sys::pcm::{DevPcm, PcmAccess, PcmParams, PcmPort, AI_DEVICE};
+use crate::sys::pcm::{AI_DEVICE, DevPcm, PcmAccess, PcmParams, PcmPort};
 
 use super::AudioError;
 
@@ -186,8 +186,7 @@ impl Ai {
             return Ok(());
         }
         if self.muted {
-            self.port
-                .set_sources(self.config.source.source_value())?;
+            self.port.set_sources(self.config.source.source_value())?;
             self.port.set_device(self.config.source.device_value())?;
             self.applied_source = Some(self.config.source);
             self.muted = false;
@@ -246,8 +245,8 @@ impl Ai {
         Ok(())
     }
 
-    /// Reset the driver buffers and discard pending frames. Playback state
-    /// is not touched.
+    /// Reset the driver buffers and discard pending frames. The started
+    /// state is not touched.
     pub fn clear_buffer(&mut self) -> Result<(), AudioError> {
         self.port.reset()?;
         self.pending.clear();
@@ -373,10 +372,7 @@ impl Ai {
             } else {
                 mono
             };
-            self.queue.push_back(PcmFrame {
-                data,
-                timestamp_ms,
-            });
+            self.queue.push_back(PcmFrame { data, timestamp_ms });
             self.previous_timestamp = Some(timestamp_ms);
             self.pending.copy_within(self.frame_bytes.., 0);
             self.pending.truncate(self.pending.len() - self.frame_bytes);
@@ -401,10 +397,8 @@ fn validate(config: &AiConfig) -> Result<(), AudioError> {
 /// Vendor `calc_size_by_rate` with the hardware mono channel; odd byte
 /// counts round up to keep whole 16-bit samples.
 fn frame_bytes(config: &AiConfig) -> usize {
-    let bytes = u64::from(config.sample_rate)
-        * u64::from(config.frame_interval_ms)
-        * SAMPLE_BYTES
-        / 1000;
+    let bytes =
+        u64::from(config.sample_rate) * u64::from(config.frame_interval_ms) * SAMPLE_BYTES / 1000;
     let mut bytes = bytes as usize;
     if !bytes.is_multiple_of(2) {
         bytes += 1;

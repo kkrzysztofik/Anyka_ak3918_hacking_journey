@@ -18,7 +18,9 @@ struct FakeState {
 
 /// Lock helper tolerant of poisoned state in tests.
 fn lock(state: &Arc<Mutex<FakeState>>) -> std::sync::MutexGuard<'_, FakeState> {
-    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl FakeState {
@@ -112,7 +114,9 @@ impl PcmPort for FakePort {
     }
 
     fn set_speaker(&mut self, enable: bool) -> io::Result<()> {
-        lock(&self.state).log.push(format!("set_speaker:{}", u8::from(enable)));
+        lock(&self.state)
+            .log
+            .push(format!("set_speaker:{}", u8::from(enable)));
         Ok(())
     }
 
@@ -211,10 +215,7 @@ fn test_ai_frame_bytes_matches_vendor_formula() {
 #[test]
 fn test_ai_owner_is_exclusive() {
     let first = AiOwner::claim().expect("first claim");
-    assert!(matches!(
-        AiOwner::claim(),
-        Err(AudioError::AiAlreadyOpen)
-    ));
+    assert!(matches!(AiOwner::claim(), Err(AudioError::AiAlreadyOpen)));
     drop(first);
     assert!(AiOwner::claim().is_ok());
 }
@@ -301,7 +302,9 @@ fn test_ai_read_frame_duplicates_mono_for_stereo() {
     // Mono input duplicated sample-by-sample; 1600 bytes is 800 mono samples.
     assert_eq!(
         frame.data,
-        (0..800i16).flat_map(|sample| [sample, sample]).collect::<Vec<i16>>()
+        (0..800i16)
+            .flat_map(|sample| [sample, sample])
+            .collect::<Vec<i16>>()
     );
     // Timer math still uses mono bytes: 448 pending bytes at 8 kHz is 28 ms.
     assert_eq!(frame.timestamp_ms, 9972);
@@ -325,7 +328,10 @@ fn test_ai_read_frame_retries_partial_reads() {
         .filter(|entry| entry.starts_with("read:"))
         .cloned()
         .collect();
-    assert_eq!(reads, ["read:500", "read:500", "read:500", "read:500", "read:48"]);
+    assert_eq!(
+        reads,
+        ["read:500", "read:500", "read:500", "read:500", "read:48"]
+    );
     // 500+500+500+500+48 reassembles one full 2048-byte period.
 }
 
@@ -390,9 +396,13 @@ fn test_ai_set_source_handles_mute_and_change() {
         ["set_sources:4", "set_device:2"].map(String::from)
     );
     ai.set_volume(0).expect("mute");
-    assert_eq!(lock(&state).log.last().map(String::as_str), Some("set_sources:0"));
+    assert_eq!(
+        lock(&state).log.last().map(String::as_str),
+        Some("set_sources:0")
+    );
     let muted_len = lock(&state).log.len();
-    ai.set_source(InputSource::Mic).expect("muted source change");
+    ai.set_source(InputSource::Mic)
+        .expect("muted source change");
     assert_eq!(lock(&state).log.len(), muted_len);
     ai.set_volume(8).expect("unmute");
     // The muted `set_source(Mic)` stored Mic as the desired source, so the

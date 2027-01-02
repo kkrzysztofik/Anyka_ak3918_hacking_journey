@@ -99,13 +99,8 @@ impl DevPcm {
             // `self`, `request` is a kernel-validated PCM ioctl number, and
             // `argument` is either null or a pointer to a live local value or
             // caller buffer whose layout matches the akpcm ABI.
-            let result = unsafe {
-                libc::ioctl(
-                    self.file.as_raw_fd(),
-                    request as libc::c_ulong,
-                    argument,
-                )
-            };
+            let result =
+                unsafe { libc::ioctl(self.file.as_raw_fd(), request as libc::c_ulong, argument) };
             if result >= 0 {
                 return Ok(());
             }

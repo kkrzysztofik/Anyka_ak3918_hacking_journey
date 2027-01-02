@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Audio encoding and PCM helpers.
+//! Audio capture, playback, and AAC encoding.
 
 pub mod aac;
 pub mod ai;
