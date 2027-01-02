@@ -377,3 +377,16 @@ fn test_ring_is_send() {
     fn assert_send<T: Send>() {}
     assert_send::<Ring>();
 }
+
+#[test]
+fn test_fallback_epoch_changes_low_token_bits() {
+    let a = fallback_epoch(100, 1_798_848_000_000_000_000);
+    let b = fallback_epoch(101, 1_798_848_001_000_000_000);
+    assert_ne!(a, 0);
+    assert_ne!(b, 0);
+    assert_ne!(
+        a & 0xFFFF,
+        b & 0xFFFF,
+        "the object-token epoch low 16 bits must vary across restarts"
+    );
+}

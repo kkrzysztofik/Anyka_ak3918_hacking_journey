@@ -142,7 +142,7 @@ impl CommandHandler for TestHandler {
     fn handle(&mut self, _ctx: &CommandContext, command: i32, _payload: &[u8]) -> CommandOutcome {
         self.seen
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(command);
         if command == self.crash_on {
             CommandOutcome::Crash
@@ -163,7 +163,10 @@ struct RingGrabHandler {
 
 impl CommandHandler for RingGrabHandler {
     fn handle(&mut self, ctx: &CommandContext, _command: i32, _payload: &[u8]) -> CommandOutcome {
-        *self.grabbed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&ctx.ring));
+        *self
+            .grabbed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&ctx.ring));
         CommandOutcome::Reply {
             status: STATUS_OK,
             payload: Vec::new(),
@@ -308,7 +311,9 @@ fn test_first_lifecycle_client_becomes_control_and_second_is_rejected() {
     send_request(&mut second, CMD_HELLO, &[]);
     assert_eq!(read_response(&mut second).0, STATUS_OK);
     // The handler only ever saw the promoted client's command.
-    let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert_eq!(*seen, vec![CMD_VI_OPEN]);
     drop(seen);
 
@@ -331,7 +336,9 @@ fn test_non_lifecycle_command_allowed_from_second_client() {
     // Streaming ops stay open to every client (C: set_iframe/set_rc).
     send_request(&mut second, CMD_VENC_SET_IFRAME, &[]);
     assert_eq!(read_response(&mut second).0, STATUS_OK);
-    let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert_eq!(*seen, vec![CMD_VI_OPEN, CMD_VENC_SET_IFRAME]);
     drop(seen);
 
@@ -351,7 +358,9 @@ fn test_unknown_command_gets_error_without_handler() {
     // Command id 999 is not in the C wire protocol.
     send_request(&mut client, 999, &[]);
     assert_eq!(read_response(&mut client).0, STATUS_ERROR);
-    let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert!(seen.is_empty(), "handler must not see unknown commands");
     drop(seen);
 
@@ -378,7 +387,9 @@ fn test_core_answers_vpss_and_reserved_commands_without_handler() {
         send_request(&mut client, command, &[]);
         assert_eq!(read_response(&mut client).0, STATUS_ERROR);
     }
-    let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert!(
         seen.is_empty(),
         "handler must not see core-answered commands"
@@ -419,15 +430,80 @@ fn test_control_client_disconnect_crashes() {
 fn test_frame_client_disconnect_keeps_server_running() {
     let paths = test_paths("frame-drop");
     let server = Server::bind(config(&paths)).unwrap_or_else(|e| panic!("bind: {e}"));
+    let ctx = server.context();
     let frame = connect(&paths.frame_main);
     let mut ctrl = connect(&paths.ctrl);
     let rx = spawn(server, TestHandler::new().0);
-    // A frame hang-up clears only that channel.
+
+    // Confirm the frame client is registered before dropping it.
+    let deadline = std::time::Instant::now() + TEST_TIMEOUT;
+    while ctx.frames.main_fd().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        ctx.frames.main_fd().is_some(),
+        "frame client was not registered"
+    );
     drop(frame);
+    // Wait for the poll loop to observe the hang-up and clear the channel.
+    let deadline = std::time::Instant::now() + TEST_TIMEOUT;
+    while ctx.frames.main_fd().is_some() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        ctx.frames.main_fd().is_none(),
+        "frame client was not cleared after hang-up"
+    );
     // The server keeps serving: a clean shutdown still works.
     send_request(&mut ctrl, CMD_SHUTDOWN, &[]);
     assert_eq!(read_response(&mut ctrl).0, STATUS_OK);
     assert!(matches!(exit_of(&rx), ServerExit::CleanShutdown));
+}
+
+#[test]
+fn test_cleanup_closes_frame_client_with_retained_context() {
+    let paths = test_paths("cleanup-context");
+    let server = Server::bind(config(&paths)).unwrap_or_else(|e| panic!("bind: {e}"));
+    let ctx = server.context();
+    let mut frame = connect(&paths.frame_main);
+    let mut ctrl = connect(&paths.ctrl);
+    let rx = spawn(server, NotifyHandler);
+
+    // Ensure the frame client is accepted and registered before shutdown.
+    send_request(&mut ctrl, CMD_VENC_SET_IFRAME, &le(STREAM_MAIN));
+    assert_eq!(read_response(&mut ctrl).0, STATUS_OK);
+    assert_eq!(read_notification(&mut frame).stream_id, STREAM_MAIN);
+
+    send_request(&mut ctrl, CMD_SHUTDOWN, &[]);
+    assert_eq!(read_response(&mut ctrl).0, STATUS_OK);
+    assert!(matches!(exit_of(&rx), ServerExit::CleanShutdown));
+
+    // The retained context still holds a notifier clone, but cleanup closed
+    // the accepted frame stream itself.
+    let mut byte = [0u8; 1];
+    let outcome = frame.read(&mut byte);
+    assert_closed(outcome, "cleanup should close the retained frame client");
+    drop(ctx);
+}
+
+#[test]
+fn test_partial_bind_failure_unlinks_bound_sockets() {
+    let paths = test_paths("partial-bind");
+    let mut cfg = config(&paths);
+    cfg.frame_sub_path = paths.frame_sub.join("missing").join("sub.sock");
+    assert!(Server::bind(cfg).is_err());
+    assert!(
+        !paths.ctrl.exists(),
+        "ctrl socket should be unlinked after a later bind failure"
+    );
+    assert!(
+        !paths.frame_main.exists(),
+        "main socket should be unlinked after a later bind failure"
+    );
+    assert!(
+        !paths.ring.exists(),
+        "ring file should be unlinked after bind failure"
+    );
 }
 
 #[test]
@@ -520,7 +596,7 @@ fn test_shutdown_requires_control_and_cleans_up() {
     // The ring carries the SHUTDOWN flag and all socket paths are unlinked.
     let ring = grabbed
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .unwrap_or_else(|| panic!("handler never ran"))
         .clone();

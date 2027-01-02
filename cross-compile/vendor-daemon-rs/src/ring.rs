@@ -173,6 +173,7 @@ pub struct Ring {
     base: *mut u8,
     path: PathBuf,
     epoch: u32,
+    cleanup_on_drop: bool,
 }
 
 // SAFETY: `Ring` owns its mapping exclusively (one `Ring` per path per
@@ -194,13 +195,13 @@ unsafe fn atomic_u32<'a>(ptr: *mut u32) -> &'a AtomicU32 {
 }
 
 impl Ring {
-    /// Create (open/truncate/map/initialize) the ring at `path`.
+    /// Create (open/size/map/initialize) the ring at `path`.
     pub fn create(path: &Path) -> Result<Self, RingError> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
-            .truncate(true)
+            .truncate(false)
             .mode(0o600)
             .open(path)?;
         file.set_len(VD_SHM_TOTAL_SIZE as u64)?;
@@ -244,6 +245,7 @@ impl Ring {
             base: base as *mut u8,
             path: path.to_path_buf(),
             epoch,
+            cleanup_on_drop: true,
         })
     }
 
@@ -461,8 +463,8 @@ impl Ring {
     /// Intended for the daemon's wedged-worker path: if a worker may still
     /// write through the mapping, the process must exit without `Drop`
     /// unmapping it. The next daemon generation recreates the file.
-    pub fn leak(self) {
-        std::mem::forget(self);
+    pub fn leak(mut self) {
+        self.cleanup_on_drop = false;
     }
 
     /// Pointer to the header of slot `index`, inside the live mapping.
@@ -482,6 +484,9 @@ impl Ring {
 
 impl Drop for Ring {
     fn drop(&mut self) {
+        if !self.cleanup_on_drop {
+            return;
+        }
         // SAFETY: `self.base` is a mapping created by `Ring::create` with
         // `VD_SHM_TOTAL_SIZE` bytes, unmapped exactly once here.
         unsafe {
@@ -511,9 +516,14 @@ fn fresh_epoch() -> u32 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let mut epoch = (std::process::id() as u64).wrapping_mul(2_654_435_761) ^ now;
-    epoch = epoch.rotate_left(16);
-    let mut epoch = epoch as u32;
+    fallback_epoch(std::process::id(), now)
+}
+
+/// Mix fallback inputs and fold to 32 bits so the low 16 bits used by the
+/// object-token epoch still change when the PID or clock changes.
+fn fallback_epoch(pid: u32, now_ns: u64) -> u32 {
+    let mixed = u64::from(pid).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ now_ns;
+    let mut epoch = (mixed ^ (mixed >> 32)) as u32;
     if epoch == 0 {
         epoch = 1;
     }

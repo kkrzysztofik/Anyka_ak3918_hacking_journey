@@ -96,10 +96,12 @@ control ownership. `CMD_SHUTDOWN` is lifecycle: reply OK, then stop.
 - Slot states: EMPTY=0, WRITING=1, READY=2, READING=3. Ring flags: SHUTDOWN=1,
   OVERFLOW=2. Frame types: P=0, I=1, B=2, Pi=3. Streams: main=0, sub=1,
   audio=2.
-- `Ring::create` opens/truncates `/tmp/vendor-frame-ring.shm` (mode 0600), maps
-  it, zeroes the header/slots, and stamps a fresh non-zero epoch drawn from
-  `/dev/urandom` (falling back to PID/clock). Recreating over the same path
-  must produce a different epoch.
+- `Ring::create` opens `/tmp/vendor-frame-ring.shm` (mode 0600) without
+  truncating it, resizes it to the fixed total, maps it, zeroes the
+  header/slots, and stamps a fresh non-zero epoch drawn from `/dev/urandom`
+  (falling back to a PID/clock mix). Avoiding truncation keeps a client mapping
+  the old inode from receiving SIGBUS during a daemon restart. Recreating over
+  the same path must produce a different epoch.
 - Write order: reject shutdown/too-large, check `write_seq - read_seq >= 8`
   (set OVERFLOW, return full), mark slot WRITING, copy, barrier, fill slot
   fields, mark READY, increment `write_seq`. `wall_clock_us` is filled before

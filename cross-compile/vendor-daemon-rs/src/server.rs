@@ -5,9 +5,10 @@
 //! main-frame, sub-frame). One control client holds "control" status: the
 //! first client to send a lifecycle command is promoted; further lifecycle
 //! commands from other clients are rejected with `STATUS_ERROR` but their
-//! payload is still consumed so the connection stays usable. `CMD_HELLO` and
-//! `CMD_SHUTDOWN` plus unknown commands are answered by the server itself;
-//! every other known command reaches the [`CommandHandler`].
+//! payload is still consumed so the connection stays usable. `CMD_HELLO`,
+//! `CMD_SHUTDOWN`, the VPSS no-ops, reserved VENC pull commands, and unknown
+//! commands are answered by the server itself; the remaining known commands
+//! reach the [`CommandHandler`].
 
 #[cfg(test)]
 mod tests;
@@ -15,7 +16,7 @@ mod tests;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::protocol::{
@@ -174,29 +175,18 @@ impl FrameNotifier {
 
     /// The current main-channel client descriptor, if any.
     fn main_fd(&self) -> Option<RawFd> {
-        lock(&self.main).as_ref().map(|stream| stream.as_raw_fd())
+        lock(&self.main).as_ref().map(AsRawFd::as_raw_fd)
     }
 
     /// The current sub-channel client descriptor, if any.
     fn sub_fd(&self) -> Option<RawFd> {
-        lock(&self.sub).as_ref().map(|stream| stream.as_raw_fd())
+        lock(&self.sub).as_ref().map(AsRawFd::as_raw_fd)
     }
 
     /// Number of connected frame clients (0..=2).
     fn client_count(&self) -> usize {
         self.main_fd().is_some() as usize + self.sub_fd().is_some() as usize
     }
-}
-
-/// Which poll slot an index belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Owner {
-    ControlListener,
-    MainListener,
-    SubListener,
-    Control,
-    MainFrame,
-    SubFrame,
 }
 
 /// What [`Server::process_request`] decided.
@@ -212,16 +202,50 @@ fn write_response(stream: &mut UnixStream, status: i32, payload: &[u8]) -> io::R
     stream.write_all(&encode_response(status, payload))
 }
 
+/// Unix listener paired with its socket path. Dropping it closes the listener
+/// and unlinks the path, covering partial construction and a server dropped
+/// before `run`.
+struct BoundListener {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
+impl BoundListener {
+    fn bind(path: &Path) -> io::Result<Self> {
+        let listener = sys::unix_listener(path)?;
+        Ok(Self {
+            listener,
+            path: path.to_path_buf(),
+        })
+    }
+
+    fn accept(&self) -> io::Result<UnixStream> {
+        match self.listener.accept() {
+            Ok((stream, _)) => Ok(stream),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+impl AsRawFd for BoundListener {
+    fn as_raw_fd(&self) -> RawFd {
+        self.listener.as_raw_fd()
+    }
+}
+
+impl Drop for BoundListener {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// A bound lifecycle server; [`Server::run`] consumes it.
 pub struct Server {
     ring: Arc<Mutex<Ring>>,
     frames: FrameNotifier,
-    ctrl_listener: UnixListener,
-    frame_main_listener: UnixListener,
-    frame_sub_listener: UnixListener,
-    ctrl_path: PathBuf,
-    frame_main_path: PathBuf,
-    frame_sub_path: PathBuf,
+    ctrl_listener: BoundListener,
+    frame_main_listener: BoundListener,
+    frame_sub_listener: BoundListener,
 }
 
 impl Server {
@@ -230,18 +254,15 @@ impl Server {
     /// clients may connect ahead of the poll loop.
     pub fn bind(config: ServerConfig) -> Result<Self, ServerError> {
         let ring = Ring::create(&config.ring_path)?;
-        let ctrl_listener = sys::unix_listener(&config.ctrl_path)?;
-        let frame_main_listener = sys::unix_listener(&config.frame_main_path)?;
-        let frame_sub_listener = sys::unix_listener(&config.frame_sub_path)?;
+        let ctrl_listener = BoundListener::bind(&config.ctrl_path)?;
+        let frame_main_listener = BoundListener::bind(&config.frame_main_path)?;
+        let frame_sub_listener = BoundListener::bind(&config.frame_sub_path)?;
         Ok(Self {
             ring: Arc::new(Mutex::new(ring)),
             frames: FrameNotifier::new(),
             ctrl_listener,
             frame_main_listener,
             frame_sub_listener,
-            ctrl_path: config.ctrl_path,
-            frame_main_path: config.frame_main_path,
-            frame_sub_path: config.frame_sub_path,
         })
     }
 
@@ -262,30 +283,8 @@ impl Server {
         let mut exit = ServerExit::Crash;
 
         'poll: loop {
-            // Rebuild the tiny poll set each iteration: 3 listeners, then
-            // control clients, then at most two frame clients.
-            let mut fds: Vec<sys::PollFd> = vec![
-                sys::PollFd::new(self.ctrl_listener.as_raw_fd(), sys::POLLIN),
-                sys::PollFd::new(self.frame_main_listener.as_raw_fd(), sys::POLLIN),
-                sys::PollFd::new(self.frame_sub_listener.as_raw_fd(), sys::POLLIN),
-            ];
-            let mut owners: Vec<Owner> = vec![
-                Owner::ControlListener,
-                Owner::MainListener,
-                Owner::SubListener,
-            ];
-            for stream in &control_clients {
-                fds.push(sys::PollFd::new(stream.as_raw_fd(), sys::POLLIN));
-                owners.push(Owner::Control);
-            }
-            if let Some(fd) = self.frames.main_fd() {
-                fds.push(sys::PollFd::new(fd, sys::POLLIN));
-                owners.push(Owner::MainFrame);
-            }
-            if let Some(fd) = self.frames.sub_fd() {
-                fds.push(sys::PollFd::new(fd, sys::POLLIN));
-                owners.push(Owner::SubFrame);
-            }
+            let control_count = control_clients.len();
+            let (mut fds, main_frame_index, sub_frame_index) = self.poll_fds(&control_clients);
 
             match sys::poll(&mut fds, 1000) {
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -294,96 +293,115 @@ impl Server {
                 Ok(_) => {}
             }
 
-            // Accept new control connections; over MAX_CLIENTS the new
-            // descriptor is dropped (closed) immediately, as in C.
-            if fds[0].revents & sys::POLLIN != 0 {
-                match self.ctrl_listener.accept() {
-                    Ok((stream, _addr)) => {
-                        if control_clients.len() + self.frames.client_count() < MAX_CLIENTS {
-                            control_clients.push(stream);
-                        }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => {
-                        exit = ServerExit::Crash;
-                        break;
-                    }
+            // Accept new connections; over MAX_CLIENTS each descriptor is
+            // dropped (closed) immediately, as in C.
+            if fds[0].revents & sys::POLLIN != 0
+                && self.accept_control_client(&mut control_clients).is_err()
+            {
+                exit = ServerExit::Crash;
+                break;
+            }
+            for (index, is_main) in [(1usize, true), (2usize, false)] {
+                if fds[index].revents & sys::POLLIN != 0
+                    && self.accept_frame_client(is_main, &control_clients).is_err()
+                {
+                    exit = ServerExit::Crash;
+                    break 'poll;
                 }
             }
 
-            // Accept frame connections: one client per channel; extras are
-            // dropped (closed) by `store_*` and then leave scope.
-            for (index, is_main) in [(1usize, true), (2, false)] {
-                if fds[index].revents & sys::POLLIN == 0 {
+            // Service control clients that were in this poll set.
+            for (offset, stream) in control_clients.iter_mut().take(control_count).enumerate() {
+                if fds[3 + offset].revents & (sys::POLLIN | sys::POLLHUP | sys::POLLERR) == 0 {
                     continue;
                 }
-                let listener = if is_main {
-                    &self.frame_main_listener
-                } else {
-                    &self.frame_sub_listener
-                };
-                match listener.accept() {
-                    Ok((stream, _addr)) => {
-                        let client_count = control_clients.len() + self.frames.client_count();
-                        if is_main {
-                            self.frames.store_main(stream, client_count);
-                        } else {
-                            self.frames.store_sub(stream, client_count);
-                        }
+                match self.process_request(stream, &mut handler, &ctx, &mut control_fd) {
+                    RequestAction::Continue => {}
+                    RequestAction::Shutdown => {
+                        exit = ServerExit::CleanShutdown;
+                        break 'poll;
                     }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => {
+                    RequestAction::Crash => {
                         exit = ServerExit::Crash;
                         break 'poll;
                     }
                 }
             }
 
-            // Service ready client slots (round-robin, as in C).
-            let mut index = 3;
-            while index < fds.len() {
-                let revents = fds[index].revents;
-                match owners[index] {
-                    Owner::Control => {
-                        if revents & (sys::POLLIN | sys::POLLHUP | sys::POLLERR) != 0 {
-                            let stream = &mut control_clients[index - 3];
-                            match self.process_request(stream, &mut handler, &ctx, &mut control_fd)
-                            {
-                                RequestAction::Continue => {}
-                                RequestAction::Shutdown => {
-                                    exit = ServerExit::CleanShutdown;
-                                    break 'poll;
-                                }
-                                RequestAction::Crash => {
-                                    exit = ServerExit::Crash;
-                                    break 'poll;
-                                }
-                            }
-                        }
-                        index += 1;
-                    }
-                    Owner::MainFrame => {
-                        if revents & (sys::POLLHUP | sys::POLLERR) != 0 {
-                            self.frames.clear_main();
-                        }
-                        index += 1;
-                    }
-                    Owner::SubFrame => {
-                        if revents & (sys::POLLHUP | sys::POLLERR) != 0 {
-                            self.frames.clear_sub();
-                        }
-                        index += 1;
-                    }
-                    // Listener slots were handled above; they never appear
-                    // in the tail, but keep the match exhaustive.
-                    Owner::ControlListener | Owner::MainListener | Owner::SubListener => {
-                        index += 1;
-                    }
-                }
+            if let Some(index) = main_frame_index
+                && fds[index].revents & (sys::POLLHUP | sys::POLLERR) != 0
+            {
+                self.frames.clear_main();
+            }
+            if let Some(index) = sub_frame_index
+                && fds[index].revents & (sys::POLLHUP | sys::POLLERR) != 0
+            {
+                self.frames.clear_sub();
             }
         }
 
         self.cleanup(exit)
+    }
+
+    /// Rebuild the poll set: three listeners, all control clients, then the
+    /// currently connected main/sub frame clients. Returns their slot indexes.
+    fn poll_fds(
+        &self,
+        control_clients: &[UnixStream],
+    ) -> (Vec<sys::PollFd>, Option<usize>, Option<usize>) {
+        let mut fds = vec![
+            sys::PollFd::new(self.ctrl_listener.as_raw_fd(), sys::POLLIN),
+            sys::PollFd::new(self.frame_main_listener.as_raw_fd(), sys::POLLIN),
+            sys::PollFd::new(self.frame_sub_listener.as_raw_fd(), sys::POLLIN),
+        ];
+        for stream in control_clients {
+            fds.push(sys::PollFd::new(stream.as_raw_fd(), sys::POLLIN));
+        }
+        let main_frame_index = self.frames.main_fd().map(|fd| {
+            fds.push(sys::PollFd::new(fd, sys::POLLIN));
+            fds.len() - 1
+        });
+        let sub_frame_index = self.frames.sub_fd().map(|fd| {
+            fds.push(sys::PollFd::new(fd, sys::POLLIN));
+            fds.len() - 1
+        });
+        (fds, main_frame_index, sub_frame_index)
+    }
+
+    /// Accept one pending control connection, enforcing the combined client
+    /// limit; an extra connection is closed immediately.
+    fn accept_control_client(&self, control_clients: &mut Vec<UnixStream>) -> io::Result<()> {
+        let stream = match self.ctrl_listener.accept() {
+            Ok(stream) => stream,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        if control_clients.len() + self.frames.client_count() < MAX_CLIENTS {
+            control_clients.push(stream);
+        }
+        Ok(())
+    }
+
+    /// Accept one pending frame connection for the selected listener. Channel
+    /// duplicates and connections over `MAX_CLIENTS` are closed immediately.
+    fn accept_frame_client(&self, is_main: bool, control_clients: &[UnixStream]) -> io::Result<()> {
+        let listener = if is_main {
+            &self.frame_main_listener
+        } else {
+            &self.frame_sub_listener
+        };
+        let stream = match listener.accept() {
+            Ok(stream) => stream,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let client_count = control_clients.len() + self.frames.client_count();
+        if is_main {
+            self.frames.store_main(stream, client_count);
+        } else {
+            self.frames.store_sub(stream, client_count);
+        }
+        Ok(())
     }
 
     /// Read one request frame from a control client and dispatch it.
@@ -477,14 +495,13 @@ impl Server {
         }
     }
 
-    /// Unlink the socket paths (both exit paths, so a crashed daemon leaves no
-    /// stale sockets) and, on clean shutdown, mark the ring shut down; the
-    /// `Ring` drop then unmaps and unlinks the mapping (C `vd_ring_shutdown` +
-    /// `vd_ring_destroy`).
+    /// Clear both frame channels, unlink the socket paths via the listener
+    /// guards, and on clean shutdown mark the ring shut down; the `Ring` drop
+    /// then unmaps and unlinks the mapping (C `vd_ring_shutdown` +
+    /// `vd_ring_destroy`). Both exit paths clean up in 6a.
     fn cleanup(self, exit: ServerExit) -> ServerExit {
-        let _ = std::fs::remove_file(&self.ctrl_path);
-        let _ = std::fs::remove_file(&self.frame_main_path);
-        let _ = std::fs::remove_file(&self.frame_sub_path);
+        self.frames.clear_main();
+        self.frames.clear_sub();
         if exit == ServerExit::CleanShutdown {
             lock(&self.ring).shutdown();
         }
