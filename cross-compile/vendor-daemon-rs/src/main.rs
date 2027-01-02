@@ -7,37 +7,10 @@
 //! crash the process exits immediately (code 1) without ring unmap/unlink
 //! or socket cleanup, and the supervisor restarts the daemon pair.
 
+use vendor_daemon_rs::backend::Backend;
 use vendor_daemon_rs::logging;
-use vendor_daemon_rs::protocol::STATUS_ERROR;
-use vendor_daemon_rs::server::{
-    CommandContext, CommandHandler, CommandOutcome, Server, ServerConfig, ServerExit,
-};
+use vendor_daemon_rs::server::{Server, ServerConfig, ServerExit};
 use vendor_daemon_rs::sys;
-
-/// Temporary command handler until the real backend is wired: replies
-/// `STATUS_ERROR` to every command (no hardware surface yet) and preserves
-/// the crash-only exit policy.
-struct NoopHandler;
-
-impl CommandHandler for NoopHandler {
-    fn handle(&mut self, _ctx: &CommandContext, _command: i32, _payload: &[u8]) -> CommandOutcome {
-        CommandOutcome::Reply {
-            status: STATUS_ERROR,
-            payload: Vec::new(),
-        }
-    }
-
-    fn on_exit(&mut self, _ctx: &CommandContext, exit: ServerExit) {
-        if exit == ServerExit::Crash {
-            // Crash-only policy (C `main.c`): exit immediately so the
-            // supervisor restarts the pair; the ring keeps its mapping and
-            // the sockets keep their paths for the next generation.
-            sys::exit_now(1);
-        }
-        // CleanShutdown: nothing to stop yet (push workers arrive with the
-        // backend); the server core tears down the ring and sockets.
-    }
-}
 
 fn main() {
     let logger = logging::init();
@@ -55,11 +28,14 @@ fn main() {
         }
     };
 
-    let exit = server.run_until(NoopHandler, sys::signals::shutdown_flag());
+    // The backend owns the hardware state and the command dispatch; its
+    // exit hook applies the crash-only policy.
+    let backend = Backend::new(server.context());
+    let exit = server.run_until(backend, sys::signals::shutdown_flag());
     match exit {
         ServerExit::CleanShutdown => logger.info("vendor-daemon exiting cleanly"),
-        // Unreachable with `NoopHandler` (its hook exits on Crash); keep the
-        // crash-only guarantee explicit for any future handler.
+        // Unreachable with `Backend` (its hook exits on Crash); keep the
+        // crash-only guarantee explicit for any future change.
         ServerExit::Crash => sys::exit_now(1),
     }
 }

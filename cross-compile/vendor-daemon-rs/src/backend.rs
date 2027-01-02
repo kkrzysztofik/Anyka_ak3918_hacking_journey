@@ -1,0 +1,133 @@
+//! Backend state: the object table, the hardware prerequisites, and the
+//! daemon-maintained last error, plus the [`CommandHandler`] dispatch for
+//! the commands the core server delegates here.
+//!
+//! The backend is hardware-free at construction: every SDK surface is an
+//! `Option` filled by the first matching command (`CMD_VI_MATCH_SENSOR` for
+//! the sensor config, `CMD_VI_OPEN` for the ION pool). Commands that are
+//! known but not implemented until later phases answer `STATUS_ERROR`
+//! without touching hardware.
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::PoisonError;
+
+use anyka_sdk::isp::SensorCfg;
+use anyka_sdk::sys::ion::IonPool;
+use anyka_sdk::vi::Vi;
+
+use crate::handlers::{decode, vi};
+use crate::object::ObjectTable;
+use crate::protocol::{
+    CMD_GET_ERROR_NO, CMD_GET_ERROR_STR, CMD_VI_CAPTURE_OFF, CMD_VI_CAPTURE_ON, CMD_VI_CLOSE,
+    CMD_VI_GET_SENSOR_RESOLUTION, CMD_VI_MATCH_SENSOR, CMD_VI_OPEN, CMD_VI_SET_CHANNEL_ATTR,
+    CMD_VI_SET_FLIP_MIRROR, STATUS_ERROR, STATUS_OK,
+};
+use crate::server::{CommandContext, CommandHandler, CommandOutcome, ServerExit};
+use crate::sys;
+
+/// One live hardware object tracked by token.
+pub enum BackendObject {
+    /// A sensor video device opened by `CMD_VI_OPEN`.
+    Vi(Vi),
+}
+
+/// The daemon-maintained last error, served by `CMD_GET_ERROR_NO`/`_STR`.
+#[derive(Debug, Clone)]
+pub struct LastError {
+    /// Error number. The C daemon leaks the vendor SDK's negative return
+    /// codes; this daemon maps every SDK failure to `STATUS_ERROR` (-1) and
+    /// keeps the vendor detail in [`LastError::message`].
+    pub number: i32,
+    /// Human-readable `"command <id>: <SDK error>"` message, served
+    /// NUL-terminated.
+    pub message: String,
+}
+
+/// The command handler: hardware state plus dispatch.
+pub struct Backend {
+    pub(crate) objects: ObjectTable<BackendObject>,
+    pub(crate) sensor_cfg: Option<SensorCfg>,
+    pub(crate) ion_pool: Option<IonPool>,
+    pub(crate) live_vi: Option<u64>,
+    pub(crate) last_error: Option<LastError>,
+}
+
+impl Backend {
+    /// Create the backend from the server context; hardware-free. The
+    /// object table starts at the ring's epoch so tokens from a previous
+    /// daemon generation are stale.
+    pub fn new(ctx: CommandContext) -> Self {
+        let epoch = ctx
+            .ring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .header()
+            .epoch;
+        Self {
+            objects: ObjectTable::new(epoch),
+            sensor_cfg: None,
+            ion_pool: None,
+            live_vi: None,
+            last_error: None,
+        }
+    }
+
+    /// Record a hardware failure in the last-error cell. Only SDK call
+    /// failures are recorded; precondition failures (missing sensor config,
+    /// full object table, stale tokens) answer `STATUS_ERROR` or
+    /// `VD_STATUS_STALE_EPOCH` without recording, matching the C daemon's
+    /// split between protocol rejections and hardware errors.
+    pub(crate) fn record_error(&mut self, command: i32, err: &dyn std::fmt::Display) {
+        self.last_error = Some(LastError {
+            number: -1,
+            message: format!("command {command}: {err}"),
+        });
+    }
+}
+
+impl CommandHandler for Backend {
+    fn handle(&mut self, _ctx: &CommandContext, command: i32, payload: &[u8]) -> CommandOutcome {
+        match command {
+            CMD_VI_MATCH_SENSOR => vi::match_sensor(self, payload),
+            CMD_VI_OPEN => vi::open(self, payload),
+            CMD_VI_CLOSE => vi::close(self, payload),
+            CMD_VI_GET_SENSOR_RESOLUTION => vi::sensor_resolution(self, payload),
+            CMD_VI_SET_CHANNEL_ATTR => vi::set_channel_attr(self, payload),
+            CMD_VI_CAPTURE_ON => vi::capture(self, payload, command, true),
+            CMD_VI_CAPTURE_OFF => vi::capture(self, payload, command, false),
+            CMD_VI_SET_FLIP_MIRROR => vi::set_flip_mirror(self, payload),
+            CMD_GET_ERROR_NO => CommandOutcome::Reply {
+                status: STATUS_OK,
+                payload: decode::error_no_payload(
+                    self.last_error.as_ref().map_or(0, |error| error.number),
+                ),
+            },
+            CMD_GET_ERROR_STR => CommandOutcome::Reply {
+                status: STATUS_OK,
+                payload: decode::error_str_payload(
+                    self.last_error.as_ref().map_or("", |error| &error.message),
+                ),
+            },
+            // Known but not implemented until later phases: answer without
+            // touching hardware.
+            _ => CommandOutcome::Reply {
+                status: STATUS_ERROR,
+                payload: Vec::new(),
+            },
+        }
+    }
+
+    fn on_exit(&mut self, _ctx: &CommandContext, exit: ServerExit) {
+        match exit {
+            // Crash-only policy (C `main.c`): exit immediately so the
+            // supervisor restarts the pair; the ring keeps its mapping and
+            // the sockets keep their paths for the next generation.
+            ServerExit::Crash => sys::exit_now(1),
+            // CleanShutdown: stop workers and detach hardware before the
+            // core tears the ring down (workers arrive with a later phase).
+            ServerExit::CleanShutdown => {}
+        }
+    }
+}

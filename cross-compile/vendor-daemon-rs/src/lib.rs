@@ -5,6 +5,8 @@
 //! `vendor-daemon` without any hardware or vendor-library dependency. The C
 //! daemon remains the production daemon; this crate is host-tested only.
 
+pub mod backend;
+pub mod handlers;
 pub mod logging;
 pub mod object;
 pub mod protocol;
