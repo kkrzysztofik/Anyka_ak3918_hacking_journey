@@ -1,0 +1,217 @@
+# Anyka SDK OSD drawing and ISP overlay — design
+
+Date: 2027-01-02
+Status: accepted for implementation
+Parent design: `docs/plans/2026-12-31-anyka-sdk-rust-design.md`
+Parent plan: `docs/plans/2026-12-31-anyka-sdk-rust.md` (Phase 4)
+Reference evidence: `cross-compile/anyka_reference/platform/libmpi/src/osd/`,
+`cross-compile/vendor-daemon/src/handlers_osd.c`,
+`cross-compile/vendor-daemon/src/osd_vpss_wrap.c`, and
+`cross-compile/anyka_reference/component/ispdrv_lib/ak39_isp2.c`
+
+## Intent
+
+Add the used OSD drawing and ISP overlay path to `anyka-sdk` in safe Rust. The
+SDK owns font loading, 4bpp canvas drawing, ION-backed canvas buffers, and the
+ISP user-parameter ioctls. It does not depend on `libmpi_osd`, `libplat_ipcsrv`,
+or the C daemon. The ONVIF layer keeps its existing policy, timezone handling,
+and 1 Hz renderer; this module supplies the hardware drawing surface it needs.
+
+## Goals
+
+- Load the camera's GB2312/ASCII font file and expose the ASCII glyph data used
+  by the current ONVIF names and timestamps (the policy layer already rejects
+  non-ASCII text).
+- Draw glyph strings, clear rectangles, and apply the vendor colour/alpha/edge
+  semantics into a 4bpp paletted canvas.
+- Own one OSD canvas per video channel, backed by ION buffers, and register it
+  with the ISP through `AK_ISP_SET_USER_PARAMS`.
+- Match the shipped camera behaviour where needed: one composited OSD plane per
+  channel (full-frame canvas), main glyphs are twice the file font height,
+  sub glyphs use the file height, and OSD canvas widths are capped at 1024
+  (main) and 640 (sub).
+- Add an `osd_probe` example that renders a static label and timestamp on both
+  channels, captures raw I420 frames for enabled/updated/disabled/re-enabled
+  states, and checks ION restoration.
+- Validate on the bench camera with the C daemon stopped and restored.
+
+## Non-goals
+
+- Multiple silicon OSD rectangles per channel. The `.198` ISP wrapper and driver
+  path composites one OSD plane per channel; logical name/datetime slots share
+  the full-frame canvas. The SDK API exposes one canvas per channel.
+- GB2312/Unicode glyph support beyond ASCII. The shipped font file contains
+  GB2312 data, but the current ONVIF configuration validates ASCII names and
+  timestamps; non-ASCII glyph codes are rejected.
+- OSD policy, timers, timezone formatting, ONVIF commands, or daemon IPC.
+  Those stay in `onvif-rust` / the future Rust daemon.
+- Custom colour tables, arbitrary font sizes, or live resizing while a frame is
+  being composed. The default 16-entry vendor table and font size 16 are used.
+- Cache maintenance syscalls: the shipped `akuio_clean_invalidate_dcache()` is
+  empty (`cross-compile/anyka_reference/platform/uiolib/akuio.c`) and
+  `libmpi_osd` performs no cache operations. The OSD path matches that contract;
+  hardware validation checks for stale pixels.
+
+## Hardware and vendor facts
+
+- **One plane per channel.** `libmpi_osd` requests three rects, but
+  `osd_vpss_wrap.c` documents that the camera ISP loses the rect index and
+  composites only one OSD plane per video channel. Name and datetime are drawn
+  into the same full-frame canvas (rect 0).
+- **Canvas caps.** `ak_osd_get_max_rect` caps main width at 1024 and sub width
+  at 640; the height remains the channel height.
+- **Font file.** `/usr/local/ak_font_16.bin`, font size 16. Each ASCII glyph
+  (`code < 0x80`) is `size * size / 16` bytes (16 bytes for size 16), laid out
+  row-major with MSB-first bits, 8 pixels wide by 16 pixels high. The first
+  `128 * glyph_bytes` bytes are the ASCII values used here. Main channel glyph
+  height is `2 * file_size` (32) and sub height is `file_size` (16); ASCII
+  advance is half the glyph height. Larger glyphs use nearest-neighbour scaling
+  of the source bitmap.
+- **Canvas format.** Two pixels per byte: even x is the low nibble, odd x is the
+  high nibble. Canvas bytes are `width * height / 2`. A drawing cell writes
+  foreground/background palette indices; a one-pixel four-neighbour edge is
+  painted with the edge palette index after glyphs are drawn.
+- **ISP buffers.** For each channel the vendor allocates a drawing canvas of
+  `width * height / 2` bytes and a separate OSD DMA buffer of `width * height`
+  bytes (the driver keeps two ping-pong copies of the canvas), then sends:
+  1. `AK_ISP_USER_CID_SET_OSD_COLOR_TABLE_ATTR` with the default 16 u32 table.
+  2. `AK_ISP_USER_CID_SET_MAIN/SUB_CHANNEL_OSD_MEM_ATTR`; the wrapper's
+     effective data layout is `[u32 dma_paddr][u32 size]` where `size` is
+     `width * height`.
+  3. `AK_ISP_USER_CID_SET_MAIN/SUB_CHANNEL_OSD_CONTEXT_ATTR`; the wrapper's
+     effective data layout is
+     `[u32 bitmap_paddr][u32 width][u32 height][u16 x][u16 y][u16 alpha][u16 enable]`.
+  All multi-byte fields are little-endian. `enable=0` clears the channel and
+  uses zero payload fields.
+- **Alpha.** `OsdStyle.alpha` is 1..=100; the value sent to the ISP is
+  `alpha * 15 / 100` (the shipped `ak_osd_set_alpha` transform).
+- **ISP ioctl ABI.** `AK_ISP_SET_USER_PARAMS = 0x4004496d`; user-parameter
+  structs are 132 bytes (`u32 id`, `[u8; 128] data`). OSD CID constants are
+  `0x4005490a` (colour table), `0x4005490b` (main context), `0x4005490c` (sub
+  context), `0x4005490d` (main memory), and `0x4005490e` (sub memory), derived
+  from `ak_isp_char.h`.
+
+## API
+
+`osd` is a public module in `anyka-sdk`:
+
+```rust
+pub enum OsdChannel { Main, Sub }
+
+pub struct OsdStyle {
+    pub foreground: u8,
+    pub background: u8,
+    pub edge: u8,
+    pub alpha: u8,
+}
+
+pub struct Font { /* private */ }
+impl Font {
+    pub fn load(path: &Path, size: u16) -> Result<Self, OsdError>;
+    pub fn size(&self) -> u16;
+}
+
+pub struct Osd { /* private */ }
+impl Osd {
+    pub fn open(pool: IonPool, font: Font, main: Resolution, sub: Resolution)
+        -> Result<Self, OsdError>;
+    pub fn channel_dims(&self, channel: OsdChannel) -> Result<Resolution, OsdError>;
+    pub fn set_style(&mut self, style: OsdStyle) -> Result<(), OsdError>;
+    pub fn set_rect(&mut self, channel: OsdChannel, x: i32, y: i32,
+        width: u32, height: u32) -> Result<(), OsdError>;
+    pub fn draw_str(&mut self, channel: OsdChannel, x: i32, y: i32,
+        glyphs: &[u16]) -> Result<(), OsdError>;
+    pub fn clear(&mut self, channel: OsdChannel, x: i32, y: i32,
+        width: u32, height: u32) -> Result<(), OsdError>;
+    pub fn set_enabled(&mut self, channel: OsdChannel, enabled: bool)
+        -> Result<(), OsdError>;
+}
+```
+
+`OsdError` uses `thiserror` and covers I/O, ISP, ION, invalid font, unsupported
+glyph, invalid style, invalid rectangle, missing canvas, out-of-bounds drawing,
+and invalid glyph count. `OsdStyle::default()` is foreground `1`, background
+`2`, edge `2`, alpha `80`, matching the current ONVIF defaults.
+
+```rust
+pub(crate) struct IspUserParam { pub id: u32, pub data: [u8; 128] }
+impl IspDevice {
+    pub(crate) fn set_user_param(&self, param: &IspUserParam) -> io::Result<()>;
+}
+```
+
+## Behaviour
+
+- `Osd::open` stores the video resolutions, opens one `IspDevice`, sends the
+  default colour table, and initialises style. It does not allocate canvases.
+- `channel_dims` returns `(min(video_width, 1024), video_height)` for main and
+  `(min(video_width, 640), video_height)` for sub. These are the maximum canvas
+  dimensions and match `ak_osd_get_max_rect`.
+- `set_rect` validates `x >= 0`, `y >= 0`, positive even width/height at least
+  the channel glyph height, canvas dimensions no larger than `channel_dims`, and
+  `x + width <= video_width`, `y + height <= video_height`.
+  If the dimensions changed, allocate the new bitmap (`width*height/2`) and DMA
+  ping-pong buffer (`width*height`) from the pool, then send the channel's MEM
+  attr; on success replace the old buffers, otherwise keep the old state.
+  If dimensions are unchanged, only update x/y (no allocation or MEM ioctl).
+- `draw_str` requires a configured canvas, 1..=128 ASCII glyphs (`< 0x80`),
+  `x >= 0`, `x < canvas_width`, and `y + glyph_height <= canvas_height`. It
+  draws foreground/background pixels for each glyph (clipping/stopping before a
+  glyph that would cross the right edge, matching vendor behaviour), then draws
+  the one-pixel edge around front pixels, then sends the channel context attr
+  with `enable=1` and the current alpha. Non-ASCII or empty glyph lists are
+  rejected before touching the canvas.
+- `clear` requires a configured canvas and an origin inside it; zeroes the
+  requested rectangle (clamped to the canvas, nibble-aligned when x/width are
+  odd), then sends the context attr.
+- `set_enabled(false)` sends a zeroed channel context attr (`enable=0`);
+  `set_enabled(true)` requires a canvas and re-sends its context attr.
+- `set_style` validates palette indices 0..=15 and alpha 1..=100 and stores the
+  style. Like the vendor API, existing canvas pixels keep their old indices;
+  the next draw or enable uses the new style/alpha.
+- `Drop` best-effort disables both channels and releases the ION buffers.
+
+## Testing
+
+Host tests cover:
+
+- ISP user-param IDs and exact 132-byte/field-offset serialization.
+- Font loading from a synthetic ASCII table, truncated/wrong-size rejection,
+  glyph lookup, and main/sub glyph heights and advance.
+- Canvas drawing/nibble order, foreground/background/edge pixels, odd origins,
+  right-edge clipping, out-of-bounds y rejection, glyph count/ASCII rejection,
+  and clear rectangle clamping.
+- Style bounds and default; `channel_dims` caps; pure rectangle validation.
+- `Send` assertions for `Osd`/`Font` where applicable.
+
+`osd_probe` is the hardware test: it prints ION usage, writes raw I420 frames
+for `on`, `update`, `off`, and `reenable` on both channels, and fails on any
+ION leak.
+
+## Hardware validation
+
+Build `osd_probe` for ARM, upload it with the existing camera tooling, stop
+`vendor-daemon` through `/tmp/supctl`, run:
+`osd_probe /data/sensor /tmp/osd_probe 25`.
+Convert the raw I420 outputs to PNG with ffmpeg and verify the static label and
+timestamp are visible on both main and sub; the `update` frame differs only in
+the changed text; `off` has no overlay; `reenable` restores it. Confirm ION
+free equals the pre-open baseline after dropping the OSD and VI. Restore
+`vendor-daemon` and check the camera diagnostics.
+
+## Risks and mitigations
+
+- **Separate `/dev/isp_char` open while VI is active.** The vendor OSD helper
+  uses ISP user params independently of the VI handle. Hardware validation
+  confirms a second open works; if it does not, the fallback is to route user
+  params through `Vi`'s ISP session.
+- **Wrong user-param data layout.** The vendor wrapper rewrites the start of
+  `AK_ISP_USER_PARAM`; the serializers pin the layout in host tests and the
+  probe is the oracle.
+- **Memory pressure** (24 MB): two channels need at most ~1.73 MB of ION
+  buffers; the probe checks baseline restoration.
+- **Alpha/palette mismatch** can make text hard to see; probe uses the vendor
+  defaults and a visible style, and hardware frames are inspected visually.
+- **Font file variability**: only ASCII glyphs are used; malformed/truncated
+  files fail loudly at `Font::load`.
+
