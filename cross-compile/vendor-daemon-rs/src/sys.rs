@@ -120,6 +120,7 @@ pub fn unix_listener(path: &Path) -> io::Result<UnixListener> {
         if libc::listen(fd, 4) < 0 {
             let err = io::Error::last_os_error();
             libc::close(fd);
+            let _ = std::fs::remove_file(path);
             return Err(err);
         }
         fd

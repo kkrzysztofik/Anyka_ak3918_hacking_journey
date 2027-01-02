@@ -368,6 +368,38 @@ fn test_frame_client_disconnect_keeps_server_running() {
 }
 
 #[test]
+fn test_max_clients_counts_control_and_frame_clients() {
+    let paths = test_paths("max-clients");
+    let server = Server::bind(config(&paths)).unwrap_or_else(|e| panic!("bind: {e}"));
+    let _main = connect(&paths.frame_main);
+    let _sub = connect(&paths.frame_sub);
+    let mut first = connect(&paths.ctrl);
+    let mut second = connect(&paths.ctrl);
+    let (handler, _seen) = TestHandler::new();
+    let rx = spawn(server, handler);
+
+    // Two frame clients plus two control clients reach MAX_CLIENTS (4).
+    for client in [&mut first, &mut second] {
+        send_request(client, CMD_HELLO, &[]);
+        assert_eq!(read_response(client).0, STATUS_OK);
+    }
+
+    // A third control client is accepted and immediately closed by the server.
+    let mut extra = connect(&paths.ctrl);
+    let mut byte = [0u8; 1];
+    let outcome = extra.read(&mut byte);
+    assert!(
+        matches!(outcome, Ok(0) | Err(_)),
+        "extra control client should be closed, got {outcome:?}"
+    );
+
+    // The four accepted clients still work; the first becomes control.
+    send_request(&mut first, CMD_SHUTDOWN, &[]);
+    assert_eq!(read_response(&mut first).0, STATUS_OK);
+    assert!(matches!(exit_of(&rx), ServerExit::CleanShutdown));
+}
+
+#[test]
 fn test_second_frame_client_is_rejected_and_first_still_receives() {
     let paths = test_paths("frame-second");
     let server = Server::bind(config(&paths)).unwrap_or_else(|e| panic!("bind: {e}"));

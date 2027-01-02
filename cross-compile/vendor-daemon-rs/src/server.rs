@@ -143,19 +143,21 @@ impl FrameNotifier {
         }
     }
 
-    /// Register the main-channel client; an existing client makes this an
-    /// extra connection, which the caller then drops (closing it).
-    fn store_main(&self, stream: UnixStream) {
+    /// Register the main-channel client if the channel is free and the
+    /// server-wide `MAX_CLIENTS` limit is not reached; otherwise the stream is
+    /// dropped (closing it).
+    fn store_main(&self, stream: UnixStream, client_count: usize) {
         let mut guard = lock(&self.main);
-        if guard.is_none() {
+        if guard.is_none() && client_count < MAX_CLIENTS {
             *guard = Some(stream);
         }
     }
 
-    /// Register the sub-channel client; see [`Self::store_main`].
-    fn store_sub(&self, stream: UnixStream) {
+    /// Register the sub-channel client if the channel is free and the
+    /// server-wide `MAX_CLIENTS` limit is not reached; see [`Self::store_main`].
+    fn store_sub(&self, stream: UnixStream, client_count: usize) {
         let mut guard = lock(&self.sub);
-        if guard.is_none() {
+        if guard.is_none() && client_count < MAX_CLIENTS {
             *guard = Some(stream);
         }
     }
@@ -178,6 +180,11 @@ impl FrameNotifier {
     /// The current sub-channel client descriptor, if any.
     fn sub_fd(&self) -> Option<RawFd> {
         lock(&self.sub).as_ref().map(|stream| stream.as_raw_fd())
+    }
+
+    /// Number of connected frame clients (0..=2).
+    fn client_count(&self) -> usize {
+        self.main_fd().is_some() as usize + self.sub_fd().is_some() as usize
     }
 }
 
@@ -292,7 +299,7 @@ impl Server {
             if fds[0].revents & sys::POLLIN != 0 {
                 match self.ctrl_listener.accept() {
                     Ok((stream, _addr)) => {
-                        if control_clients.len() < MAX_CLIENTS {
+                        if control_clients.len() + self.frames.client_count() < MAX_CLIENTS {
                             control_clients.push(stream);
                         }
                     }
@@ -317,10 +324,11 @@ impl Server {
                 };
                 match listener.accept() {
                     Ok((stream, _addr)) => {
+                        let client_count = control_clients.len() + self.frames.client_count();
                         if is_main {
-                            self.frames.store_main(stream);
+                            self.frames.store_main(stream, client_count);
                         } else {
-                            self.frames.store_sub(stream);
+                            self.frames.store_sub(stream, client_count);
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => {}

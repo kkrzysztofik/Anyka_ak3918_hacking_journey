@@ -35,6 +35,7 @@ pub const VD_TOK_EPOCH_SHIFT: u32 = 16;
 /// Epoch field mask (16 bits).
 pub const VD_TOK_EPOCH_MASK: u32 = 0xFFFF;
 
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectKind {
     /// Video input device.
