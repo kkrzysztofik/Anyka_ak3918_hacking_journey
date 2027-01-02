@@ -145,7 +145,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::ring::{Ring, RingFrame, VD_FRAME_TYPE_I, VD_FRAME_TYPE_P, VD_SHM_SLOT_DATA_SIZE};
 use crate::server::FrameNotifier;
@@ -176,6 +176,16 @@ impl FakeSource {
         Self {
             script: script.into_iter().collect(),
         }
+    }
+}
+
+/// A source that stays alive (returning Timeout) until the stop flag is set.
+struct IdleSource;
+
+impl VideoPushSource for IdleSource {
+    fn poll_frame(&mut self, _timeout: Duration) -> Result<VideoFrame, SourceError> {
+        std::thread::sleep(Duration::from_millis(1));
+        Err(SourceError::Timeout)
     }
 }
 
@@ -319,6 +329,15 @@ fn test_heartbeat_only_due_for_main_every_300_frames() {
     assert!(heartbeat_due(0, 600));
     // The sub stream never drives liveness (C: stream_id == 0 only).
     assert!(!heartbeat_due(1, 300));
+}
+
+#[test]
+fn test_write_heartbeat_rejects_symlink_and_non_regular_paths() {
+    // O_NOFOLLOW refuses the /proc/self/exe symlink, and the fstat check
+    // refuses /dev/null; neither call may touch the target or panic.
+    write_heartbeat(Path::new("/proc/self/exe"), 1);
+    write_heartbeat(Path::new("/dev/null"), 1);
+    assert!(std::fs::metadata("/dev/null").is_ok());
 }
 
 #[test]
@@ -477,20 +496,57 @@ fn test_start_stop_lifecycle_and_idempotent_start() {
     let ring = test_ring("lifecycle");
     let mut mgr = manager(ring.clone());
     assert_eq!(mgr.slot_status(STREAM_MAIN), SlotStatus::Free);
-    mgr.start_video(
-        STREAM_MAIN,
-        Box::new(FakeSource::new(vec![frame(16, 100, 1, false), closed()])),
-    )
-    .unwrap();
+    mgr.start_video(STREAM_MAIN, Box::new(IdleSource)).unwrap();
     assert_eq!(mgr.slot_status(STREAM_MAIN), SlotStatus::Active);
     // Starting an active slot is a no-op success (C: already active, ignoring).
-    mgr.start_video(STREAM_MAIN, Box::new(FakeSource::new(vec![])))
-        .unwrap();
+    mgr.start_video(STREAM_MAIN, Box::new(IdleSource)).unwrap();
     assert!(mgr.stop_slot(STREAM_MAIN).is_ok());
     assert_eq!(mgr.slot_status(STREAM_MAIN), SlotStatus::Free);
     // Stopping an unknown stream id is a no-op success (C: out of range).
     assert!(mgr.stop_slot(99).is_ok());
     assert!(!mgr.any_join_pending());
+}
+
+#[test]
+fn test_finished_worker_is_reaped_and_restart_runs() {
+    let ring = test_ring("reap");
+    let mut mgr = manager(ring.clone());
+    mgr.start_video(STREAM_MAIN, Box::new(FakeSource::new(vec![closed()])))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while mgr.slot_status(STREAM_MAIN) != SlotStatus::Free {
+        assert!(
+            Instant::now() < deadline,
+            "slot stayed active after worker closed"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The slot is free again; a new start must actually spawn and publish.
+    mgr.start_video(
+        STREAM_MAIN,
+        Box::new(FakeSource::new(vec![frame(64, 100, 7, false), closed()])),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let wrote = ring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .header()
+            .write_seq;
+        if wrote >= 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "restarted worker did not publish"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let guard = ring.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(guard.slot(0).expect("slot written").seq_no, 7);
+    drop(guard);
+    assert!(mgr.stop_slot(STREAM_MAIN).is_ok());
 }
 
 #[test]

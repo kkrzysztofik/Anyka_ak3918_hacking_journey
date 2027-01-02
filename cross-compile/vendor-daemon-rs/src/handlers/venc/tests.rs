@@ -111,6 +111,25 @@ fn stored_spec(backend: &mut Backend, token: u64) -> VencSpec {
 }
 
 #[test]
+fn test_venc_tokens_are_tracked_and_cleared() {
+    let ctx = test_context("venc-tokens");
+    let mut backend = Backend::new(ctx.clone());
+    let first = open_token(&mut backend, &valid_open_payload());
+    let second = open_token(&mut backend, &valid_open_payload());
+    assert_eq!(backend.venc_tokens, vec![first, second]);
+    // Closing one token removes only its entry.
+    let (status, _) = reply_of(super::close(&mut backend, &first.to_le_bytes()));
+    assert_eq!(status, STATUS_OK);
+    assert_eq!(backend.venc_tokens, vec![second]);
+    // VI_CLOSE cleanup drains the stream-owner and VENC-token lists.
+    backend.stream_owners.push((u64::MAX, second));
+    backend.clear_venc_tokens();
+    assert!(backend.venc_tokens.is_empty());
+    assert!(backend.stream_owners.is_empty());
+    assert!(backend.objects.resolve(second, ObjectKind::Venc).is_err());
+}
+
+#[test]
 fn test_set_cfg_path_is_ok_noop() {
     let ctx = test_context("cfg");
     let mut backend = Backend::new(ctx.clone());

@@ -21,7 +21,7 @@ use anyka_sdk::venc::{EncoderSpec, VencService};
 use anyka_sdk::vi::Vi;
 
 use crate::handlers::{audio, decode, isp, osd, venc, vi};
-use crate::object::ObjectTable;
+use crate::object::{ObjectKind, ObjectTable};
 use crate::protocol::{
     CMD_AENC_CLOSE, CMD_AENC_OPEN, CMD_AENC_SET_ATTR, CMD_AI_CLOSE, CMD_AI_OPEN,
     CMD_AI_SET_ADC_VOLUME, CMD_AI_SET_ASLC_VOLUME, CMD_AUDIO_PLAY, CMD_AUDIO_START_PUSH,
@@ -129,6 +129,8 @@ pub struct Backend {
     /// registration order; the reverse lookup `CMD_VENC_CANCEL_STREAM`
     /// needs to clear the owner's active-stream link.
     pub(crate) stream_owners: Vec<(u64, u64)>,
+    /// Registered VENC tokens; `VI_CLOSE` retires them with their streams.
+    pub(crate) venc_tokens: Vec<u64>,
     /// The video push workers and their join policy (Task 7).
     pub(crate) push: PushManager,
     /// The one-clip-at-a-time guard for `CMD_AUDIO_PLAY`: claimed by the
@@ -157,6 +159,7 @@ impl Backend {
             osd: None,
             venc_service: None,
             stream_owners: Vec::new(),
+            venc_tokens: Vec::new(),
             push: PushManager::new(ctx.ring.clone(), ctx.frames.clone()),
             sound_busy: Arc::new(AtomicBool::new(false)),
             last_error: None,
@@ -173,6 +176,17 @@ impl Backend {
             number: -1,
             message: format!("command {command}: {err}"),
         });
+    }
+
+    /// Remove every VENC and STREAM object token and its owner link after the
+    /// encoder service has been stopped by `VI_CLOSE`.
+    pub(crate) fn clear_venc_tokens(&mut self) {
+        for (stream_token, _) in self.stream_owners.drain(..) {
+            let _ = self.objects.unregister(stream_token, ObjectKind::Stream);
+        }
+        for venc_token in self.venc_tokens.drain(..) {
+            let _ = self.objects.unregister(venc_token, ObjectKind::Venc);
+        }
     }
 }
 
@@ -238,7 +252,9 @@ impl CommandHandler for Backend {
             CMD_GET_ERROR_STR => CommandOutcome::Reply {
                 status: STATUS_OK,
                 payload: decode::error_str_payload(
-                    self.last_error.as_ref().map_or("", |error| &error.message),
+                    self.last_error
+                        .as_ref()
+                        .map_or("(null)", |error| &error.message),
                 ),
             },
             // Known but not implemented until later phases: answer without

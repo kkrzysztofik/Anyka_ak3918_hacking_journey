@@ -172,10 +172,13 @@ pub(crate) fn open(backend: &mut Backend, payload: &[u8]) -> CommandOutcome {
             active_stream: None,
         }),
     ) {
-        Ok(token) => CommandOutcome::Reply {
-            status: STATUS_OK,
-            payload: decode::token_payload(token),
-        },
+        Ok(token) => {
+            backend.venc_tokens.push(token);
+            CommandOutcome::Reply {
+                status: STATUS_OK,
+                payload: decode::token_payload(token),
+            }
+        }
         Err(err) => {
             backend.record_error(CMD_VENC_OPEN, &err);
             error_reply()
@@ -186,9 +189,8 @@ pub(crate) fn open(backend: &mut Backend, payload: &[u8]) -> CommandOutcome {
 /// `CMD_VENC_CLOSE`: remove the VENC token, cancelling its active stream
 /// first (the same cleanup path as `CMD_VENC_CANCEL_STREAM`).
 ///
-/// The token is retired before the stream cancel runs, so a client retry
-/// cannot resolve a half-torn-down encoder — the same rule C's
-/// `handle_venc_cancel_stream` applies by unregistering before the cancel.
+/// If the stream cancel fails, the VENC token stays live so a retry can
+/// find the half-torn-down encoder, matching C's failure handling.
 pub(crate) fn close(backend: &mut Backend, payload: &[u8]) -> CommandOutcome {
     let Some(token) = decode::u64_at(payload, 0) else {
         return error_reply();
@@ -219,34 +221,55 @@ pub(crate) fn close(backend: &mut Backend, payload: &[u8]) -> CommandOutcome {
     // The table guarantees the stored kind, so the only `Some` case is the
     // live token just resolved; retire it now that its stream is gone.
     match backend.objects.unregister(token, ObjectKind::Venc) {
-        Some(BackendObject::Venc(_)) => ok_reply(),
+        Some(BackendObject::Venc(_)) => {
+            backend.venc_tokens.retain(|candidate| *candidate != token);
+            ok_reply()
+        }
         _ => stale_reply(),
     }
 }
 
-/// Cancel one already-validated STREAM token: retire the token, remove the
-/// encoder, stop and drop the service when no encoders remain, and clear the
-/// owning VENC token's active link when that token is still live.
+/// Cancel one already-live STREAM token: stop its push worker, retire the
+/// token, remove the encoder, stop and drop the service when no encoders
+/// remain, and clear the owning VENC token's active link.
 ///
 /// `command` names the entry command for the last-error cell. Called by
-/// `CMD_VENC_CANCEL_STREAM` (after its own resolve) and by `CMD_VENC_CLOSE`
-/// (which has already unregistered the VENC token, so the owner lookup finds
-/// nothing to clear).
+/// `CMD_VENC_CANCEL_STREAM`, `CMD_VENC_CLOSE`, and a repeated
+/// `CMD_VENC_REQUEST_STREAM`.
 fn cancel_registered_stream(
     backend: &mut Backend,
     stream_token: u64,
     command: i32,
 ) -> CommandOutcome {
+    let (encoder_id, channel) = {
+        let Ok(BackendObject::Stream(stream)) =
+            backend.objects.resolve(stream_token, ObjectKind::Stream)
+        else {
+            // Already gone: nothing left to do.
+            return ok_reply();
+        };
+        (stream.id(), stream.channel())
+    };
+    // A worker watching this stream exits on StreamClosed by itself, but the
+    // slot would still report Active. Stop and join it before retiring the
+    // encoder so a subsequent start actually spawns a worker.
+    let stream_id = match channel {
+        VideoChannel::Main => STREAM_MAIN,
+        VideoChannel::Sub => STREAM_SUB,
+    };
+    if let Err(err) = backend.push.stop_slot(stream_id) {
+        backend.record_error(command, &err);
+        return error_reply();
+    }
     // Retire the token before the SDK removal runs: a client retry must not
     // resolve the stream again in the meantime (C does the same).
-    let Some(BackendObject::Stream(stream)) =
+    let Some(BackendObject::Stream(_stream)) =
         backend.objects.unregister(stream_token, ObjectKind::Stream)
     else {
-        // Already gone (for example `CMD_VENC_CLOSE` cancelled it first):
-        // nothing left to do.
         return ok_reply();
     };
-    let encoder_id = stream.id();
+    // The unregistered Arc drops here; the encoder index came from the
+    // resolve above.
     // The owner lookup answers which VENC token's active link to clear; the
     // entry is removed whether or not the owner is still live.
     let venc_token = match backend

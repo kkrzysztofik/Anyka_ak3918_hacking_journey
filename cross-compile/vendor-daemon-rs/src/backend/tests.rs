@@ -178,13 +178,13 @@ fn test_match_sensor_failure_records_last_error() {
 fn test_get_error_commands_with_no_error_yet() {
     let ctx = test_context("error-empty");
     let mut backend = Backend::new(ctx.clone());
-    // No error yet: number 0 and an empty (terminator-only) message.
+    // No error yet: number 0 and C's literal `(null)` string.
     let (status, payload) = reply_of(backend.handle(&ctx, CMD_GET_ERROR_NO, &[]));
     assert_eq!(status, STATUS_OK);
     assert_eq!(payload, 0i32.to_le_bytes().to_vec());
     let (status, payload) = reply_of(backend.handle(&ctx, CMD_GET_ERROR_STR, &[]));
     assert_eq!(status, STATUS_OK);
-    assert_eq!(payload, vec![0]);
+    assert_eq!(payload, b"(null)\0".to_vec());
 }
 
 #[test]

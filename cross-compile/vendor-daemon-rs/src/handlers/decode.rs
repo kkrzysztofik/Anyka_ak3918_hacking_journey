@@ -101,9 +101,8 @@ pub fn error_no_payload(number: i32) -> Vec<u8> {
     number.to_le_bytes().to_vec()
 }
 
-/// Encode a last-error message NUL-terminated, terminator included. An
-/// empty message encodes as just the terminator (the C daemon answers the
-/// no-error case with the literal `"(null)"`; see the module docs).
+/// Encode a last-error message NUL-terminated, terminator included. The
+/// caller supplies `"(null)"` for the no-error case, matching C.
 pub fn error_str_payload(message: &str) -> Vec<u8> {
     let mut payload = message.as_bytes().to_vec();
     payload.push(0);

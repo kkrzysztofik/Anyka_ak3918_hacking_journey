@@ -175,6 +175,7 @@ pub(crate) fn close(backend: &mut Backend, payload: &[u8]) -> CommandOutcome {
     {
         backend.record_error(CMD_VI_CLOSE, &err);
     }
+    backend.clear_venc_tokens();
     backend.osd = None;
     match backend.objects.unregister(token, ObjectKind::Vi) {
         Some(_) => {

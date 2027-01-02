@@ -200,11 +200,22 @@ pub fn le_pairs_to_i16(bytes: &[u8]) -> Vec<i16> {
         .collect()
 }
 
+/// Clears the one-clip busy flag when playback returns or unwinds.
+struct BusyGuard<'a>(&'a AtomicBool);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Drive one clip to completion on the worker thread, then clear `busy`.
 ///
-/// The busy flag is cleared LAST on every exit path, after the DAC and the
-/// amplifier pin are left in their final state (C's `done:` label).
+/// The guard clears the busy flag LAST on every normal exit or unwind, after
+/// the DAC and the amplifier pin are left in their final state (C's `done:`
+/// label).
 pub fn run_playback(request: &SoundRequest, busy: &AtomicBool) {
+    let _busy = BusyGuard(busy);
     let start = Instant::now();
     // Re-stat: the handler's check is an early gate; the file may have
     // changed in between, and C's worker re-stats too.
@@ -213,7 +224,6 @@ pub fn run_playback(request: &SoundRequest, busy: &AtomicBool) {
             "sound: refusing non-regular path: {}",
             request.path.display()
         ));
-        busy.store(false, Ordering::Release);
         return;
     }
     if let Err(err) = play_clip(request, start) {
@@ -222,7 +232,6 @@ pub fn run_playback(request: &SoundRequest, busy: &AtomicBool) {
             request.path.display()
         ));
     }
-    busy.store(false, Ordering::Release);
 }
 
 /// Open the device and clip, play, and leave the speaker disabled on every

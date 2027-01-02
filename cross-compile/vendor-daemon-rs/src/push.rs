@@ -472,20 +472,44 @@ impl PushManager {
     /// The lifecycle state of the slot a stream id maps to; unknown ids
     /// report [`SlotStatus::Free`] (callers reject them via
     /// [`slot_index`] before starting).
-    pub fn slot_status(&self, stream_id: u32) -> SlotStatus {
-        match slot_index(stream_id) {
-            Some(index) => {
-                let slot = &self.slots[index];
-                if slot.join_pending {
-                    SlotStatus::JoinPending
-                } else if slot.active {
-                    SlotStatus::Active
-                } else {
-                    SlotStatus::Free
-                }
-            }
-            None => SlotStatus::Free,
+    pub fn slot_status(&mut self, stream_id: u32) -> SlotStatus {
+        let Some(index) = slot_index(stream_id) else {
+            return SlotStatus::Free;
+        };
+        self.reap_finished(index);
+        let slot = &self.slots[index];
+        if slot.join_pending {
+            SlotStatus::JoinPending
+        } else if slot.active {
+            SlotStatus::Active
+        } else {
+            SlotStatus::Free
         }
+    }
+
+    /// Reap a worker that exited on its own (for example on `StreamClosed`).
+    /// Without this, the slot would keep reporting `Active` while nothing
+    /// polled the encoder, and a later `start` would be silently swallowed.
+    fn reap_finished(&mut self, index: usize) {
+        let slot = &mut self.slots[index];
+        if !slot.active || slot.join_pending {
+            return;
+        }
+        let finished = match slot.completion.as_ref() {
+            Some(completion) => match completion.try_recv() {
+                Ok(()) | Err(mpsc::TryRecvError::Disconnected) => true,
+                Err(mpsc::TryRecvError::Empty) => false,
+            },
+            None => true,
+        };
+        if !finished {
+            return;
+        }
+        if let Some(handle) = slot.handle.take() {
+            let _ = handle.join();
+        }
+        slot.completion = None;
+        slot.active = false;
     }
 
     /// Whether any slot holds a detached worker; shutdown must fail loudly
@@ -546,6 +570,7 @@ impl PushManager {
         let Some(index) = slot_index(stream_id) else {
             return Err(StartError::InvalidSlot);
         };
+        self.reap_finished(index);
         if self.slots[index].join_pending {
             return Err(StartError::JoinPending);
         }
