@@ -255,11 +255,12 @@ integration tests against a fake handler backend.
 
 Implemented on 2027-01-02 on branch `feat/vendor-daemon-rs` (base `4bb719ee`).
 Code commits: `682a928a` (protocol), `bebf97af` (ring), `32135e27` (objects),
-`12a224fd` (push clocks), `3d45747f` (server), parent fixes `796bc094`, and
-Claude-review fixes `c52e8341`, and bot-review fixes `d37fb8e6`. Docs:
-`ba9ed44c` (plan), `3d281f67` (approval), and this outcome update.
+`12a224fd` (push clocks), `3d45747f` (server), parent fixes `796bc094`,
+Claude-review fixes `c52e8341`, bot-review fixes `d37fb8e6`, and Copilot-review
+fixes `e0434a48`. Docs: `ba9ed44c` (plan), `3d281f67` (approval), and this
+outcome update.
 
-Host validation at `d37fb8e6`: 67 `vendor-daemon-rs` tests pass, the merged
+Host validation at `e0434a48`: 71 `vendor-daemon-rs` tests pass, the merged
 `anyka-sdk` baseline is 262 passing, `fmt --check`, clippy
 `--all-targets -D warnings`, rustdoc `-D warnings`, and the ARM release library
 build all pass. Server tests passed 10 consecutive runs. No binary, SDK
@@ -271,8 +272,9 @@ gate.
 - `protocol`: all command ids, lifecycle/known classification, little-endian
   request/response framing, 20-byte frame notifications, status/socket constants.
 - `ring`: 64-byte header + 8 x 256 KiB slots, fresh `/dev/urandom` epoch,
-  no-truncate restart sizing, low-bit-mixed fallback epoch, atomic shared
-  fields (state, sequences, flags, counters), volatile slot metadata, CAS-based
+  exclusive `flock` ownership, no-truncate restart sizing, low-bit-mixed
+  fallback epoch, atomic shared fields (state, sequences, flags, counters),
+  volatile slot metadata, lease-safe destination claim, wrapping-distance CAS
   P/Pi eviction with a relative `read_seq` advance, reset, shutdown,
   unlink-on-drop, and `Ring::leak` for a future wedged-worker exit.
 - `object`: 64-slot token table with kind, epoch low-16, live-slot, stored-kind,
@@ -282,7 +284,9 @@ gate.
 - `server`/`sys`: three listeners with backlog 4, poll loop, control-client
   lifecycle, combined `MAX_CLIENTS`, core replies for HELLO/SHUTDOWN/VPSS and
   reserved VENC commands, listener-owned socket cleanup, frame-channel close
-  during cleanup, and bounded host tests.
+  during cleanup, non-blocking notification writes that close a stalled or
+  partial peer, HUP/ERR-only frame polling, a 1 s control-request deadline, and
+  bounded host tests.
 
 ### Deviations and decisions
 
@@ -308,6 +312,13 @@ gate.
   the unsafe boundary stays confined to `ring` and `sys`.
 - `Ring::leak` is implemented with a `cleanup_on_drop` flag rather than
   `mem::forget`, so the intentional skip is explicit and analyser-clean.
+- A control request must complete within a 1 s absolute deadline, and frame
+  notification writes are non-blocking with immediate channel close on
+  partial/full/dead writes. Both are deliberate hardening beyond C; a stalled
+  control client becomes `Crash`, and a stalled frame client is dropped.
+- `Ring::reset` retains C's contract: it is only safe while consumers are
+  quiescent. The protocol has no cross-process reader lock, so the caller (6b
+  push-start) must not reset while leases or new frames are in flight.
 
 ### Remaining for 6b/6c
 
