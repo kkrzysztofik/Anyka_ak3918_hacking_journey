@@ -23,10 +23,11 @@ use crate::object::ObjectTable;
 use crate::protocol::{
     CMD_GET_ERROR_NO, CMD_GET_ERROR_STR, CMD_VENC_CANCEL_STREAM, CMD_VENC_CLOSE, CMD_VENC_OPEN,
     CMD_VENC_REQUEST_STREAM, CMD_VENC_SET_CFG_PATH, CMD_VENC_SET_IFRAME, CMD_VENC_SET_RC,
-    CMD_VI_CAPTURE_OFF, CMD_VI_CAPTURE_ON, CMD_VI_CLOSE, CMD_VI_GET_SENSOR_RESOLUTION,
-    CMD_VI_MATCH_SENSOR, CMD_VI_OPEN, CMD_VI_SET_CHANNEL_ATTR, CMD_VI_SET_FLIP_MIRROR,
-    STATUS_ERROR, STATUS_OK,
+    CMD_VENC_START_PUSH, CMD_VENC_STOP_PUSH, CMD_VI_CAPTURE_OFF, CMD_VI_CAPTURE_ON, CMD_VI_CLOSE,
+    CMD_VI_GET_SENSOR_RESOLUTION, CMD_VI_MATCH_SENSOR, CMD_VI_OPEN, CMD_VI_SET_CHANNEL_ATTR,
+    CMD_VI_SET_FLIP_MIRROR, STATUS_ERROR, STATUS_OK,
 };
+use crate::push::PushManager;
 use crate::server::{CommandContext, CommandHandler, CommandOutcome, ServerExit};
 use crate::sys;
 
@@ -77,6 +78,8 @@ pub struct Backend {
     /// registration order; the reverse lookup `CMD_VENC_CANCEL_STREAM`
     /// needs to clear the owner's active-stream link.
     pub(crate) stream_owners: Vec<(u64, u64)>,
+    /// The video push workers and their join policy (Task 7).
+    pub(crate) push: PushManager,
     pub(crate) last_error: Option<LastError>,
 }
 
@@ -98,6 +101,7 @@ impl Backend {
             live_vi: None,
             venc_service: None,
             stream_owners: Vec::new(),
+            push: PushManager::new(ctx.ring.clone(), ctx.frames.clone()),
             last_error: None,
         }
     }
@@ -133,6 +137,8 @@ impl CommandHandler for Backend {
             CMD_VENC_SET_IFRAME => venc::set_iframe(self, payload),
             CMD_VENC_REQUEST_STREAM => venc::request_stream(self, payload),
             CMD_VENC_CANCEL_STREAM => venc::cancel_stream(self, payload),
+            CMD_VENC_START_PUSH => venc::start_push(self, payload),
+            CMD_VENC_STOP_PUSH => venc::stop_push(self, payload),
             CMD_GET_ERROR_NO => CommandOutcome::Reply {
                 status: STATUS_OK,
                 payload: decode::error_no_payload(
@@ -160,9 +166,22 @@ impl CommandHandler for Backend {
             // supervisor restarts the pair; the ring keeps its mapping and
             // the sockets keep their paths for the next generation.
             ServerExit::Crash => sys::exit_now(1),
-            // CleanShutdown: stop workers and detach hardware before the
-            // core tears the ring down (workers arrive with a later phase).
-            ServerExit::CleanShutdown => {}
+            // CleanShutdown: stop the push workers before the core tears
+            // the ring down, then detach the encoder service without joining
+            // (the process is exiting; a hung worker must not block it).
+            // A wedged worker keeps writing through the ring mapping, so
+            // exit hard instead of letting ring Drop unmap under it.
+            ServerExit::CleanShutdown => {
+                if let Err(err) = self.push.stop_all() {
+                    crate::logging::init().error(&format!("push worker stop failed: {err}"));
+                }
+                if self.push.any_join_pending() {
+                    sys::exit_now(1);
+                }
+                if let Some(service) = self.venc_service.take() {
+                    service.detach();
+                }
+            }
         }
     }
 }

@@ -6,12 +6,15 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use super::*;
 use crate::backend::{Backend, BackendObject, VencSpec};
 use crate::object::{ObjectKind, VD_OBJ_SLOTS};
 use crate::protocol::*;
+use crate::push::{PushManager, VideoPushSource};
 use crate::ring::Ring;
 use crate::server::{CommandContext, CommandHandler, FrameNotifier};
 use anyka_sdk::h264::job::H264Profile;
@@ -482,23 +485,168 @@ fn test_close_removes_token_and_second_close_is_stale() {
     assert!(backend.last_error.is_none());
 }
 
+// ---- Task 7: VENC_START_PUSH / VENC_STOP_PUSH -----------------------------
+
+/// A video source that ends immediately: the worker exits cleanly on its
+/// first poll, but the slot stays active until stopped.
+struct ClosedSource;
+
+impl VideoPushSource for ClosedSource {
+    fn poll_frame(
+        &mut self,
+        _timeout: Duration,
+    ) -> Result<crate::push::VideoFrame, crate::push::SourceError> {
+        Err(crate::push::SourceError::Closed)
+    }
+}
+
+/// A source that wedges inside its first poll after signalling `entered`,
+/// so a test can wait until the worker is definitely stuck before stopping.
+/// (A stop before the first poll is a clean stop, not a wedge: the worker
+/// would observe the stop flag and exit without ever polling.)
+struct WedgeSource {
+    entered_tx: Option<mpsc::Sender<()>>,
+    // Held for the source's lifetime so `recv` blocks instead of returning
+    // a disconnect error.
+    _keep_sender: mpsc::Sender<()>,
+    receiver: mpsc::Receiver<()>,
+}
+
+impl WedgeSource {
+    fn new() -> (Self, mpsc::Receiver<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (keep_sender, receiver) = mpsc::channel();
+        (
+            Self {
+                entered_tx: Some(entered_tx),
+                _keep_sender: keep_sender,
+                receiver,
+            },
+            entered_rx,
+        )
+    }
+}
+
+impl VideoPushSource for WedgeSource {
+    fn poll_frame(
+        &mut self,
+        _timeout: Duration,
+    ) -> Result<crate::push::VideoFrame, crate::push::SourceError> {
+        if let Some(tx) = self.entered_tx.take() {
+            let _ = tx.send(());
+        }
+        // Blocks for the lifetime of the source: a wedged worker.
+        let _ = self.receiver.recv();
+        Err(crate::push::SourceError::Closed)
+    }
+}
+
 #[test]
-fn test_push_commands_are_status_error_until_task7() {
-    let ctx = test_context("push");
+fn test_start_push_policy_runs_before_token_resolve() {
+    let ctx = test_context("push-policy");
     let mut backend = Backend::new(ctx.clone());
-    let token = open_token(&mut backend, &valid_open_payload());
-    // START_PUSH with a valid stream token and id is not implemented until
-    // Task 7; both forms answer STATUS_ERROR without touching hardware.
-    let mut payload = token.to_le_bytes().to_vec();
-    payload.extend_from_slice(&0u32.to_le_bytes());
+    // Short payload: the length gate.
+    assert_eq!(
+        reply_of(backend.handle(&ctx, CMD_VENC_START_PUSH, &[0u8; 11])).0,
+        STATUS_ERROR
+    );
+    // Unsupported stream ids: audio (Task 10) and unknown.
+    for stream_id in [STREAM_AUDIO, 3, 99] {
+        let mut payload = vec![0u8; 12];
+        payload[8..12].copy_from_slice(&stream_id.to_le_bytes());
+        assert_eq!(
+            reply_of(backend.handle(&ctx, CMD_VENC_START_PUSH, &payload)).0,
+            STATUS_ERROR,
+            "stream {stream_id}"
+        );
+    }
+    // Unknown stream token on a free slot: stale epoch.
+    let mut payload = UNKNOWN_TOKEN.to_le_bytes().to_vec();
+    payload.extend_from_slice(&STREAM_MAIN.to_le_bytes());
+    assert_eq!(
+        reply_of(backend.handle(&ctx, CMD_VENC_START_PUSH, &payload)).0,
+        VD_STATUS_STALE_EPOCH
+    );
+    // An active slot answers idempotent OK even with a garbage token: the
+    // slot policy runs before the resolve (C order).
+    backend
+        .push
+        .start_video(STREAM_MAIN, Box::new(ClosedSource))
+        .expect("start push");
+    assert_eq!(
+        reply_of(backend.handle(&ctx, CMD_VENC_START_PUSH, &payload)).0,
+        STATUS_OK
+    );
+    assert!(backend.last_error.is_none());
+}
+
+#[test]
+fn test_start_push_join_pending_is_error_and_stop_reports_it() {
+    let ctx = test_context("push-wedge");
+    let mut backend = Backend::new(ctx.clone());
+    backend.push = PushManager::with_join_timeout(
+        ctx.ring.clone(),
+        ctx.frames.clone(),
+        Duration::from_millis(50),
+    );
+    let (source, entered_rx) = WedgeSource::new();
+    backend
+        .push
+        .start_video(STREAM_MAIN, Box::new(source))
+        .expect("start push");
+    entered_rx.recv().expect("worker entered the wedge");
+    // A single stop times out: the failure is reported and the slot becomes
+    // join-pending (the wedged worker was detached, not joined).
+    assert_eq!(
+        reply_of(backend.handle(&ctx, CMD_VENC_STOP_PUSH, &STREAM_MAIN.to_le_bytes())).0,
+        STATUS_ERROR
+    );
+    assert_eq!(
+        backend.push.slot_status(STREAM_MAIN),
+        SlotStatus::JoinPending
+    );
+    // Start is now refused before the token is ever resolved (C order).
+    let mut payload = vec![0u8; 12];
+    payload[8..12].copy_from_slice(&STREAM_MAIN.to_le_bytes());
     assert_eq!(
         reply_of(backend.handle(&ctx, CMD_VENC_START_PUSH, &payload)).0,
         STATUS_ERROR
     );
+    // Stop-all reports the wedged slot's failure too.
     assert_eq!(
         reply_of(backend.handle(&ctx, CMD_VENC_STOP_PUSH, &[])).0,
         STATUS_ERROR
     );
+}
+
+#[test]
+fn test_stop_push_single_all_and_unknown_ids() {
+    let ctx = test_context("push-stop");
+    let mut backend = Backend::new(ctx.clone());
+    // Empty payload with nothing running: stop-all succeeds trivially.
+    assert_eq!(
+        reply_of(backend.handle(&ctx, CMD_VENC_STOP_PUSH, &[])).0,
+        STATUS_OK
+    );
+    // Stop one active slot.
+    backend
+        .push
+        .start_video(STREAM_SUB, Box::new(ClosedSource))
+        .expect("start push");
+    assert_eq!(
+        reply_of(backend.handle(&ctx, CMD_VENC_STOP_PUSH, &STREAM_SUB.to_le_bytes())).0,
+        STATUS_OK
+    );
+    assert_eq!(backend.push.slot_status(STREAM_SUB), SlotStatus::Free);
+    // The audio slot (2) is a valid index: a no-op stop succeeds (C).
+    assert_eq!(
+        reply_of(backend.handle(&ctx, CMD_VENC_STOP_PUSH, &STREAM_AUDIO.to_le_bytes())).0,
+        STATUS_OK
+    );
+    // Unknown stream id: protocol error.
+    assert_eq!(
+        reply_of(backend.handle(&ctx, CMD_VENC_STOP_PUSH, &99u32.to_le_bytes())).0,
+        STATUS_ERROR
+    );
     assert!(backend.last_error.is_none());
-    assert!(backend.venc_service.is_none());
 }

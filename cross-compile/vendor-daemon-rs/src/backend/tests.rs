@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::protocol::*;
+use crate::push::{SlotStatus, VideoPushSource};
 use crate::ring::Ring;
-use crate::server::{CommandContext, FrameNotifier};
+use crate::server::{CommandContext, CommandHandler, FrameNotifier, ServerExit};
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -196,14 +197,8 @@ fn test_unimplemented_known_commands_return_status_error() {
     assert!(payload.is_empty());
     // Commands that reach the handler but are not implemented until later
     // tasks answer STATUS_ERROR without touching hardware. The VENC push
-    // commands stay unimplemented until Task 7.
-    for command in [
-        CMD_VENC_START_PUSH,
-        CMD_VENC_STOP_PUSH,
-        CMD_OSD_INIT,
-        CMD_ISP_SET_BRIGHTNESS,
-        CMD_AI_OPEN,
-    ] {
+    // commands are wired in Task 7 and covered by their own tests.
+    for command in [CMD_OSD_INIT, CMD_ISP_SET_BRIGHTNESS, CMD_AI_OPEN] {
         assert_eq!(
             reply_of(backend.handle(&ctx, command, &[])).0,
             STATUS_ERROR,
@@ -212,4 +207,35 @@ fn test_unimplemented_known_commands_return_status_error() {
     }
     // Preconditions, not hardware failures: nothing recorded.
     assert!(backend.last_error.is_none());
+}
+
+// ---- Task 7: on_exit tears the push workers down --------------------------
+
+/// A video source that ends immediately: the worker exits cleanly on its
+/// first poll. The slot still counts as active until `on_exit` stops it,
+/// which is all the clean-shutdown path needs to exercise.
+struct ImmediatelyClosedSource;
+
+impl VideoPushSource for ImmediatelyClosedSource {
+    fn poll_frame(
+        &mut self,
+        _timeout: std::time::Duration,
+    ) -> Result<crate::push::VideoFrame, crate::push::SourceError> {
+        Err(crate::push::SourceError::Closed)
+    }
+}
+
+#[test]
+fn test_on_exit_clean_shutdown_stops_push_workers() {
+    let ctx = test_context("on-exit-push");
+    let mut backend = Backend::new(ctx.clone());
+    backend
+        .push
+        .start_video(STREAM_MAIN, Box::new(ImmediatelyClosedSource))
+        .expect("start push");
+    assert_eq!(backend.push.slot_status(STREAM_MAIN), SlotStatus::Active);
+    backend.on_exit(&ctx, ServerExit::CleanShutdown);
+    // Every worker joined and no slot is left join-pending.
+    assert!(!backend.push.any_join_pending());
+    assert_eq!(backend.push.slot_status(STREAM_MAIN), SlotStatus::Free);
 }

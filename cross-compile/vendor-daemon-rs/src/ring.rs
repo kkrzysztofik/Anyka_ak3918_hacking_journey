@@ -447,6 +447,43 @@ impl Ring {
         }
     }
 
+    /// Record one ring-full event (C `overflow_count++` on a refused write).
+    pub fn note_overflow(&mut self) {
+        // SAFETY: `self.base` is a live mapping owned by this `Ring`; the
+        // counter sits at its C offset and is only ever mutated through this
+        // atomic view, matching `header()` and `reset()`.
+        unsafe {
+            let hdr = self.base as *mut RingHeader;
+            atomic_u32(std::ptr::addr_of_mut!((*hdr).overflow_count))
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Record one P-frame eviction made for I-frame priority
+    /// (C `eviction_count++`).
+    pub fn note_eviction(&mut self) {
+        // SAFETY: `self.base` is a live mapping owned by this `Ring`; the
+        // counter sits at its C offset and is only ever mutated through this
+        // atomic view, matching `header()` and `reset()`.
+        unsafe {
+            let hdr = self.base as *mut RingHeader;
+            atomic_u32(std::ptr::addr_of_mut!((*hdr).eviction_count))
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Record one frame dropped during overflow (C `dropped_count++`).
+    pub fn note_dropped(&mut self) {
+        // SAFETY: `self.base` is a live mapping owned by this `Ring`; the
+        // counter sits at its C offset and is only ever mutated through this
+        // atomic view, matching `header()` and `reset()`.
+        unsafe {
+            let hdr = self.base as *mut RingHeader;
+            atomic_u32(std::ptr::addr_of_mut!((*hdr).dropped_count))
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Clear sequences/flags/counters/slot states; keep geometry and epoch.
     ///
     /// The caller must ensure consumers are quiescent (no leased `READING`

@@ -28,8 +28,10 @@ use crate::handlers::decode;
 use crate::object::ObjectKind;
 use crate::protocol::{
     CMD_VENC_CANCEL_STREAM, CMD_VENC_CLOSE, CMD_VENC_OPEN, CMD_VENC_REQUEST_STREAM,
-    CMD_VENC_SET_IFRAME, CMD_VENC_SET_RC, STATUS_ERROR, STATUS_OK, VD_STATUS_STALE_EPOCH,
+    CMD_VENC_SET_IFRAME, CMD_VENC_SET_RC, CMD_VENC_START_PUSH, STATUS_ERROR, STATUS_OK,
+    STREAM_MAIN, STREAM_SUB, VD_STATUS_STALE_EPOCH,
 };
+use crate::push::{SlotStatus, StartError, VencStreamSource, slot_index};
 use crate::server::CommandOutcome;
 
 /// A `STATUS_ERROR` reply with no payload.
@@ -483,5 +485,79 @@ pub(crate) fn cancel_stream(backend: &mut Backend, payload: &[u8]) -> CommandOut
     match backend.objects.resolve(token, ObjectKind::Stream) {
         Ok(_) => cancel_registered_stream(backend, token, CMD_VENC_CANCEL_STREAM),
         Err(_) => stale_reply(),
+    }
+}
+
+/// `CMD_VENC_START_PUSH`: start push delivery for one video stream.
+///
+/// Wire format: `[u64 stream_handle][u32 stream_id]` = 12 bytes. C order:
+/// length, then the slot policy (join-pending refuses, an active slot is an
+/// idempotent OK), then the token resolve. The policy runs before the
+/// resolve so a client retry against an active slot succeeds even if it lost
+/// the token.
+pub(crate) fn start_push(backend: &mut Backend, payload: &[u8]) -> CommandOutcome {
+    if payload.len() < 12 {
+        return error_reply();
+    }
+    let Some(stream_id) = decode::u32_at(payload, 8) else {
+        return error_reply();
+    };
+    // Audio push (slot 2) arrives with Task 10's audio worker; only main
+    // and sub have video workers here.
+    if !matches!(stream_id, STREAM_MAIN | STREAM_SUB) {
+        return error_reply();
+    }
+    match backend.push.slot_status(stream_id) {
+        SlotStatus::JoinPending => return error_reply(),
+        SlotStatus::Active => return ok_reply(),
+        SlotStatus::Free => {}
+    }
+    let Some(token) = decode::u64_at(payload, 0) else {
+        return error_reply();
+    };
+    let stream = match backend.objects.resolve(token, ObjectKind::Stream) {
+        Ok(BackendObject::Stream(stream)) => stream,
+        // Unknown, stale, or wrong-kind: C answers VD_STATUS_STALE_EPOCH.
+        _ => return stale_reply(),
+    };
+    match backend.push.start_video(
+        stream_id,
+        Box::new(VencStreamSource::new(Arc::clone(stream))),
+    ) {
+        Ok(()) => ok_reply(),
+        // The slot policy above already covers these; they stay unreachable
+        // without a concurrent stop between the policy check and the start.
+        Err(StartError::InvalidSlot) | Err(StartError::JoinPending) => error_reply(),
+        Err(StartError::Spawn(err)) => {
+            backend.record_error(CMD_VENC_START_PUSH, &err);
+            error_reply()
+        }
+    }
+}
+
+/// `CMD_VENC_STOP_PUSH`: stop push delivery for one stream (`[u32
+/// stream_id]`), or every stream when the payload is empty. C semantics:
+/// an unknown stream id is a protocol error; a single stop that cannot join
+/// its worker fails the reply; stop-all fails if any slot fails.
+pub(crate) fn stop_push(backend: &mut Backend, payload: &[u8]) -> CommandOutcome {
+    if payload.len() >= 4 {
+        let Some(stream_id) = decode::u32_at(payload, 0) else {
+            return error_reply();
+        };
+        // C: an unsupported stream_id is STATUS_ERROR, not a silent no-op.
+        if slot_index(stream_id).is_none() {
+            return error_reply();
+        }
+        match backend.push.stop_slot(stream_id) {
+            Ok(()) => ok_reply(),
+            Err(_) => error_reply(),
+        }
+    } else {
+        // Stop-all; the audio chain teardown C performs here arrives with
+        // Task 10's audio worker.
+        match backend.push.stop_all() {
+            Ok(()) => ok_reply(),
+            Err(_) => error_reply(),
+        }
     }
 }
