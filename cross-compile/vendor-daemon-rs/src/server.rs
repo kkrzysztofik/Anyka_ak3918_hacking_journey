@@ -17,6 +17,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -115,6 +116,16 @@ pub enum CommandOutcome {
 pub trait CommandHandler {
     /// Handle one decoded request.
     fn handle(&mut self, ctx: &CommandContext, command: i32, payload: &[u8]) -> CommandOutcome;
+
+    /// Called after the poll loop ends and before the core cleanup.
+    ///
+    /// `exit` is the way the run ended. On [`ServerExit::Crash`] the binary
+    /// hook exits the process immediately (crash-only policy: no ring
+    /// unmap/unlink, no socket cleanup; the supervisor restarts the daemon
+    /// pair). On [`ServerExit::CleanShutdown`] the hook may stop workers and
+    /// detach hardware services before the core tears the ring down. The
+    /// default does nothing.
+    fn on_exit(&mut self, _ctx: &CommandContext, _exit: ServerExit) {}
 }
 
 /// The two frame notification channels; at most one client per channel.
@@ -338,7 +349,24 @@ impl Server {
     }
 
     /// Run the poll loop until shutdown, crash, or fatal I/O failure.
-    pub fn run<H: CommandHandler>(self, mut handler: H) -> ServerExit {
+    ///
+    /// Delegates to [`Self::run_until`] with a shutdown flag that is never
+    /// set, so only `CMD_SHUTDOWN` or a fatal condition ends the loop.
+    pub fn run<H: CommandHandler>(self, handler: H) -> ServerExit {
+        let never_set = AtomicBool::new(false);
+        self.run_until(handler, &never_set)
+    }
+
+    /// Run the poll loop until the `shutdown` flag is set, `CMD_SHUTDOWN`
+    /// arrives, or a fatal condition ends the run.
+    ///
+    /// The flag is checked before and after the bounded poll wait, so a
+    /// signal-triggered shutdown is observed within ~1 s (matching C). The
+    /// handler's [`CommandHandler::on_exit`] hook runs after the poll loop
+    /// ends and before the core cleanup; a `Crash` hook exits the process
+    /// and never reaches cleanup. Signal-triggered exits report
+    /// [`ServerExit::CleanShutdown`].
+    pub fn run_until<H: CommandHandler>(self, mut handler: H, shutdown: &AtomicBool) -> ServerExit {
         let ctx = self.context();
         let mut control_clients: Vec<UnixStream> = Vec::new();
         // The promoted control client, by descriptor (C `g_control_fd`).
@@ -346,6 +374,12 @@ impl Server {
         let mut exit = ServerExit::Crash;
 
         'poll: loop {
+            // C checks `g_shutdown` on every main-loop iteration; observe the
+            // flag before and after the bounded poll wait.
+            if shutdown.load(Ordering::Relaxed) {
+                exit = ServerExit::CleanShutdown;
+                break;
+            }
             let control_count = control_clients.len();
             let (mut fds, main_frame_index, sub_frame_index) = self.poll_fds(&control_clients);
 
@@ -354,6 +388,11 @@ impl Server {
                 Err(_) => break,
                 Ok(0) => continue,
                 Ok(_) => {}
+            }
+
+            if shutdown.load(Ordering::Relaxed) {
+                exit = ServerExit::CleanShutdown;
+                break;
             }
 
             // Accept new connections; over MAX_CLIENTS each descriptor is
@@ -403,6 +442,10 @@ impl Server {
             }
         }
 
+        // The exit hook runs after the poll loop and before the cleanup (C
+        // stops the push workers before the ring teardown); a `Crash` hook
+        // exits the process and never returns here.
+        handler.on_exit(&ctx, exit);
         self.cleanup(exit)
     }
 

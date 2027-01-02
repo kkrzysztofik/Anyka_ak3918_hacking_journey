@@ -3,13 +3,13 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use crate::isp::{Isp3dNrRef, IspDiagnostic, IspError, IspSession, SensorCfg};
+use crate::isp::{Isp3dNrRef, IspDiagnostic, IspEffect, IspError, IspSession, SensorCfg};
 use crate::sys::ion::{IonBuffer, IonError, IonPool};
 use crate::sys::isp::IspDevice;
 use crate::sys::v4l2::{
@@ -677,6 +677,8 @@ impl CaptureState {
 
 struct ViShared {
     state: Mutex<CaptureState>,
+    /// Number of live [`Vi`] handles; the last one to drop closes hardware.
+    handles: AtomicUsize,
 }
 
 static VI_OWNER: AtomicBool = AtomicBool::new(false);
@@ -724,13 +726,25 @@ impl ViShared {
 ///
 /// Typical call order: [`Vi::open`] -> [`Vi::set_channel_attr`] ->
 /// [`Vi::capture_on`] -> [`Vi::get_frame`] -> [`Vi::capture_off`]. Only one
-/// session holds the process-wide VI/ISP owner. A returned [`ViFrame`] keeps
-/// its capture slot leased until the last clone is dropped, at which point the
-/// slot is requeued. If a stop fails, later calls report
-/// [`ViError::CleanupRequired`] until [`Vi::capture_off`] succeeds.
+/// session holds the process-wide VI/ISP owner. `Vi` is clonable: clones
+/// share the capture state and owner, and hardware closes only when the last
+/// clone is dropped. A returned [`ViFrame`] keeps its capture slot leased
+/// until the last clone is dropped, at which point the slot is requeued. If a
+/// stop fails, later calls report [`ViError::CleanupRequired`] until
+/// [`Vi::capture_off`] succeeds.
 pub struct Vi {
     shared: Arc<ViShared>,
     diagnostics: Vec<IspDiagnostic>,
+}
+
+impl Clone for Vi {
+    fn clone(&self) -> Self {
+        self.shared.handles.fetch_add(1, Ordering::AcqRel);
+        Self {
+            shared: Arc::clone(&self.shared),
+            diagnostics: self.diagnostics.clone(),
+        }
+    }
 }
 
 impl Vi {
@@ -849,6 +863,138 @@ impl Vi {
         let layout = buffer_layout(normalized.main, normalized.sub, sensor)?;
         state.attr = Some(normalized);
         state.layout = Some(layout);
+        Ok(())
+    }
+
+    /// Sets sensor flip and mirror through the ISP driver.
+    ///
+    /// Mirrors the vendor `isp_set_flip_mirror` ioctl and may be called
+    /// while capture is active. The vendor also caches the values for its
+    /// own re-application logic, which has no SDK getter, so this is
+    /// write-only.
+    pub fn set_flip_mirror(&mut self, flip: bool, mirror: bool) -> Result<(), ViError> {
+        let mut state = self.lock()?;
+        state.begin_call()?;
+        state.isp.set_flip_mirror(flip, mirror)?;
+        Ok(())
+    }
+
+    /// Applies an image effect (hue, brightness, saturation, contrast,
+    /// sharpness, or WDR) with the vendor's -50..=50 range.
+    ///
+    /// Mirrors the daemon's ISP effect commands; safe while capture is active.
+    pub fn set_isp_effect(&mut self, effect: IspEffect, value: i32) -> Result<(), ViError> {
+        let mut state = self.lock()?;
+        state.begin_call()?;
+        state.isp.set_isp_effect(effect, value)?;
+        Ok(())
+    }
+
+    /// Switches the ISP to the night (or day) subfile of the sensor config.
+    ///
+    /// Mirrors the vendor's day/night switch: modules are re-applied (except
+    /// MISC), the sharp/WDR/anti-flicker caches refresh from the new module
+    /// data, and saved user effects are re-applied. Requires a multi-mode
+    /// config for the target mode.
+    pub fn set_day_night_mode(&mut self, night: bool) -> Result<(), ViError> {
+        let mut state = self.lock()?;
+        state.begin_call()?;
+        state.isp.set_day_night_mode(night)?;
+        Ok(())
+    }
+
+    /// Sets the black-level compensation level (0..=100); 0 restores the
+    /// pristine profile captured on the first non-neutral call.
+    pub fn set_isp_blc(&mut self, level: i32) -> Result<(), ViError> {
+        let mut state = self.lock()?;
+        state.begin_call()?;
+        state.isp.set_isp_blc(level)?;
+        Ok(())
+    }
+
+    /// Returns the raw black-level attribute bytes, uninterpreted.
+    pub fn get_isp_blc(&mut self) -> Result<Vec<u8>, ViError> {
+        let mut state = self.lock()?;
+        state.begin_call()?;
+        Ok(state.isp.get_isp_blc()?)
+    }
+
+    /// Sets the white-balance mode: 0 manual, 1 auto.
+    pub fn set_isp_wb_type(&mut self, wb_type: u16) -> Result<(), ViError> {
+        let mut state = self.lock()?;
+        state.begin_call()?;
+        state.isp.set_isp_wb_type(wb_type)?;
+        Ok(())
+    }
+
+    /// Sets the manual white-balance red and blue gains, preserving the green
+    /// gain and offsets.
+    pub fn set_isp_mwb_gains(&mut self, r_gain: u16, b_gain: u16) -> Result<(), ViError> {
+        let mut state = self.lock()?;
+        state.begin_call()?;
+        state.isp.set_isp_mwb_gains(r_gain, b_gain)?;
+        Ok(())
+    }
+
+    /// Returns the raw manual-white-balance attribute bytes.
+    pub fn get_isp_mwb(&mut self) -> Result<Vec<u8>, ViError> {
+        let mut state = self.lock()?;
+        state.begin_call()?;
+        Ok(state.isp.get_isp_mwb()?)
+    }
+
+    /// Sets the power-line frequency (50 or 60 Hz) and recomputes the AE
+    /// exposure step unless the loaded profile pinned it.
+    pub fn set_isp_power_hz(&mut self, hz: i32) -> Result<(), ViError> {
+        let mut state = self.lock()?;
+        state.begin_call()?;
+        state.isp.set_isp_power_hz(hz)?;
+        Ok(())
+    }
+
+    /// Returns the current average luminance from the AE run info.
+    pub fn isp_ae_luma(&mut self) -> Result<u8, ViError> {
+        let mut state = self.lock()?;
+        state.begin_call()?;
+        Ok(state.isp.isp_ae_luma()?)
+    }
+
+    /// Returns the day/night luminance factor (vendor ratio scaled by the
+    /// daemon's `raw * 40 / avg_lumi` rule). Unavailable readings error.
+    pub fn isp_lum_factor(&mut self) -> Result<i32, ViError> {
+        let mut state = self.lock()?;
+        state.begin_call()?;
+        Ok(state.isp.isp_lum_factor()?)
+    }
+
+    /// Returns the raw AE attribute bytes; rejected when no profile is loaded.
+    pub fn isp_ae_attr(&mut self) -> Result<Vec<u8>, ViError> {
+        let mut state = self.lock()?;
+        state.begin_call()?;
+        Ok(state.isp.isp_ae_attr()?)
+    }
+
+    /// Returns the ten AWB `total_cnt` readings as signed integers.
+    pub fn isp_awb_stat(&mut self) -> Result<[i32; 10], ViError> {
+        let mut state = self.lock()?;
+        state.begin_call()?;
+        Ok(state.isp.isp_awb_stat()?)
+    }
+
+    /// Returns the raw AE run-info bytes (36 bytes, vendor layout).
+    pub fn isp_ae_run_info(&mut self) -> Result<Vec<u8>, ViError> {
+        let mut state = self.lock()?;
+        state.begin_call()?;
+        Ok(state.isp.isp_ae_run_info()?)
+    }
+
+    /// Writes the binary style-id file (one byte).
+    ///
+    /// Takes no capture lock: the file write is independent of the ISP
+    /// session, and the daemon treats style changes as config updates that
+    /// apply at the next config load.
+    pub fn set_isp_style_id(&self, style: i32) -> Result<(), ViError> {
+        crate::isp::control::write_style_id(style)?;
         Ok(())
     }
 
@@ -1041,6 +1187,7 @@ impl Vi {
         Self {
             shared: Arc::new(ViShared {
                 state: Mutex::new(state),
+                handles: AtomicUsize::new(1),
             }),
             diagnostics,
         }
@@ -1053,6 +1200,9 @@ impl Vi {
 
 impl Drop for Vi {
     fn drop(&mut self) {
+        if self.shared.handles.fetch_sub(1, Ordering::AcqRel) > 1 {
+            return;
+        }
         if let Ok(mut state) = self.shared.state.lock() {
             state.closing = true;
             if state.leased_count == 0 {

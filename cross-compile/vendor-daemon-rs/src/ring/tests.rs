@@ -444,3 +444,46 @@ fn test_evict_scans_wrapping_sequence_distance() {
     assert_eq!(ring.evict_oldest_pframe(), Some(0));
     assert_eq!(ring.header().read_seq, u32::MAX - 6);
 }
+
+#[test]
+fn test_note_overflow_increments_the_header_counter() {
+    let path = unique_ring_path("note-overflow");
+    let mut ring = Ring::create(&path).unwrap();
+    assert_eq!(ring.header().overflow_count, 0);
+    ring.note_overflow();
+    ring.note_overflow();
+    ring.note_overflow();
+    assert_eq!(ring.header().overflow_count, 3);
+    // The other counters stay untouched.
+    let hdr = ring.header();
+    assert_eq!(hdr.eviction_count, 0);
+    assert_eq!(hdr.dropped_count, 0);
+}
+
+#[test]
+fn test_note_eviction_and_dropped_increment_their_counters() {
+    let path = unique_ring_path("note-evict-drop");
+    let mut ring = Ring::create(&path).unwrap();
+    ring.note_eviction();
+    ring.note_dropped();
+    ring.note_dropped();
+    let hdr = ring.header();
+    assert_eq!(hdr.overflow_count, 0);
+    assert_eq!(hdr.eviction_count, 1);
+    assert_eq!(hdr.dropped_count, 2);
+}
+
+#[test]
+fn test_note_counters_are_cleared_by_reset() {
+    let path = unique_ring_path("note-reset");
+    let mut ring = Ring::create(&path).unwrap();
+    ring.note_overflow();
+    ring.note_eviction();
+    ring.note_dropped();
+    assert_eq!(ring.header().overflow_count, 1);
+    ring.reset();
+    let hdr = ring.header();
+    assert_eq!(hdr.overflow_count, 0);
+    assert_eq!(hdr.eviction_count, 0);
+    assert_eq!(hdr.dropped_count, 0);
+}

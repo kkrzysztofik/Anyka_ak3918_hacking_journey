@@ -6,15 +6,14 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use super::modules::{MODULE_COUNT, MODULE_HEADER_SIZE, MODULE_MAX_SIZE, SENSOR_MODULE_ID, spec};
-use super::{IspError, ModuleBlock, SensorCfg};
+use super::{DAY_SUBFILE_ID, IspError, ModuleBlock, SensorCfg};
 
 const ISP_CFG_MAX_SIZE: usize = 160 * 1024;
 const HEADER_SIZE: usize = 512;
 const MAX_SUBFILES: usize = 5;
-const DAY_SUBFILE_ID: u8 = 0;
 const SENSOR_ID_PATH: &str = "/sys/ak_info_dump/sensor_id";
 const SENSOR_IF_PATH: &str = "/sys/ak_info_dump/sensor_if";
-const STYLE_ID_PATH: &str = "/etc/jffs2/styleId";
+pub(crate) const STYLE_ID_PATH: &str = "/etc/jffs2/styleId";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DayConfig {
@@ -94,14 +93,12 @@ fn load_from_file(path: &Path) -> Result<SensorCfg, IspError> {
     let sensor_id = read_sensor_id()?;
     let style_id = read_style_id()?;
     let data = read_config_file(path)?;
-    let day = parse_config(&data, sensor_id, style_id)?;
+    let subfiles = parse_config(&data, sensor_id, style_id)?;
     Ok(SensorCfg::from_parts(
         path.to_path_buf(),
-        day.version,
         sensor_id,
         style_id,
-        day.modules,
-        day.sensor_regs,
+        subfiles,
     ))
 }
 
@@ -140,14 +137,12 @@ fn load_from_directory(path: &Path) -> Result<SensorCfg, IspError> {
             Err(IspError::ConfigTooLarge { .. }) => continue,
             Err(error) => return Err(error),
         };
-        if let Ok(day) = parse_config(&data, sensor_id, style_id) {
+        if let Ok(subfiles) = parse_config(&data, sensor_id, style_id) {
             return Ok(SensorCfg::from_parts(
                 candidate_path,
-                day.version,
                 sensor_id,
                 style_id,
-                day.modules,
-                day.sensor_regs,
+                subfiles,
             ));
         }
     }
@@ -238,7 +233,7 @@ pub(crate) fn parse_config(
     data: &[u8],
     sensor_id: u32,
     style_id: u8,
-) -> Result<DayConfig, IspError> {
+) -> Result<Vec<(u8, DayConfig)>, IspError> {
     if data.len() > ISP_CFG_MAX_SIZE {
         return Err(IspError::ConfigTooLarge {
             size: data.len(),
@@ -441,12 +436,13 @@ pub(crate) fn parse_config(
             count: subfiles.len(),
         });
     }
-    for (subfile_id, config) in subfiles {
-        if subfile_id == DAY_SUBFILE_ID {
-            return Ok(config);
-        }
+    if !subfiles
+        .iter()
+        .any(|(subfile_id, _)| *subfile_id == DAY_SUBFILE_ID)
+    {
+        return Err(IspError::MissingDaySubfile);
     }
-    Err(IspError::MissingDaySubfile)
+    Ok(subfiles)
 }
 
 #[cfg(test)]

@@ -1,8 +1,13 @@
 use super::*;
-use crate::isp::{Isp3dNrRef, IspDiagnostic, IspPort, fixture_cfg};
+use crate::isp::{
+    Isp3dNrRef, IspDiagnostic, IspEffect, IspError, IspFlipMirror, IspPort, fixture_cfg,
+};
 use crate::sys::ion::IonError;
+use crate::sys::isp::{
+    AK_ISP_GET_FRAME_RATE, AK_ISP_VP_GET_BLC, AK_ISP_VP_SET_BLC, IspFrameRateAttr, attr_to_bytes,
+};
 use crate::sys::v4l2::V4l2Buffer;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -568,8 +573,10 @@ impl BufferAllocator for FakeAllocator {
 
 struct FakeIspState {
     writes: Vec<(u32, Vec<u8>)>,
+    reads: HashMap<u32, Vec<u8>>,
     sensor: Vec<Vec<u8>>,
     refs: Vec<Isp3dNrRef>,
+    flip_mirror: Vec<IspFlipMirror>,
     fail_command: Option<(u32, i32)>,
 }
 
@@ -579,10 +586,24 @@ struct FakeIsp {
 
 impl FakeIsp {
     fn new() -> (Self, Arc<Mutex<FakeIspState>>) {
+        let mut reads = HashMap::new();
+        reads.insert(
+            AK_ISP_GET_FRAME_RATE,
+            attr_to_bytes(&IspFrameRateAttr {
+                hight_light_frame_rate: 15,
+                hight_light_max_exp_time: 1500,
+                hight_light_to_low_light_gain: 24,
+                low_light_frame_rate: 15,
+                low_light_max_exp_time: 1500,
+                low_light_to_hight_light_gain: 24,
+            }),
+        );
         let state = Arc::new(Mutex::new(FakeIspState {
             writes: Vec::new(),
+            reads,
             sensor: Vec::new(),
             refs: Vec::new(),
+            flip_mirror: Vec::new(),
             fail_command: None,
         }));
         (
@@ -617,6 +638,34 @@ impl IspPort for FakeIsp {
 
     fn set_3d_nr_ref(&mut self, attr: &Isp3dNrRef) -> io::Result<()> {
         self.state.lock().expect("isp").refs.push(*attr);
+        Ok(())
+    }
+
+    fn set_flip_mirror(&mut self, info: &IspFlipMirror) -> io::Result<()> {
+        self.state.lock().expect("isp").flip_mirror.push(*info);
+        Ok(())
+    }
+
+    fn isp_ioctl_read(&mut self, command: u32, out: &mut [u8]) -> io::Result<()> {
+        let state = self.state.lock().expect("isp");
+        match state.reads.get(&command) {
+            Some(buffer) if buffer.len() == out.len() => {
+                out.copy_from_slice(buffer);
+                Ok(())
+            }
+            Some(_) => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            None => Err(io::Error::from_raw_os_error(libc::ENOTTY)),
+        }
+    }
+
+    fn isp_ioctl_write(&mut self, command: u32, data: &[u8]) -> io::Result<()> {
+        let mut state = self.state.lock().expect("isp");
+        if let Some((fail_command, errno)) = state.fail_command
+            && fail_command == command
+        {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        state.writes.push((command, data.to_vec()));
         Ok(())
     }
 }
@@ -1257,4 +1306,117 @@ fn test_validate_failure_does_not_park_a_leased_slot() {
             .count(),
         1
     );
+}
+
+#[test]
+fn test_vi_is_send_and_sync() {
+    fn assert_send<T: Send>() {}
+    fn assert_sync<T: Sync>() {}
+    assert_send::<Vi>();
+    assert_sync::<Vi>();
+}
+
+#[test]
+fn test_vi_clone_keeps_capture_until_last_handle_drops() {
+    let (mut vi, video_state, _allocator_state, _isp_state) = configured_session();
+    vi.capture_on().expect("capture on");
+    let second = vi.clone();
+    drop(vi);
+    assert_eq!(video_state.lock().expect("video").stream_off, 0);
+    drop(second);
+    assert_eq!(video_state.lock().expect("video").stream_off, 1);
+}
+
+#[test]
+fn test_vi_clone_with_live_frame_closes_on_last_handle_and_frame_drop() {
+    let (mut vi, video_state, _allocator_state, _isp_state) = configured_session();
+    vi.capture_on().expect("capture on");
+    let frame = vi.get_frame(Duration::from_secs(1)).expect("frame");
+    let second = vi.clone();
+    drop(vi);
+    assert_eq!(video_state.lock().expect("video").stream_off, 0);
+    drop(second);
+    assert_eq!(video_state.lock().expect("video").stream_off, 0);
+    drop(frame);
+    assert_eq!(video_state.lock().expect("video").stream_off, 1);
+}
+
+#[test]
+fn test_set_flip_mirror_sends_expected_payload() {
+    let (mut vi, _video_state, _allocator_state, isp_state) = configured_session();
+    vi.set_flip_mirror(true, false).expect("set flip mirror");
+    assert_eq!(
+        isp_state.lock().expect("isp").flip_mirror,
+        vec![IspFlipMirror {
+            flip_en: 1,
+            mirror_en: 0,
+        }]
+    );
+}
+
+#[test]
+fn test_vi_isp_controls_reject_out_of_range_values() {
+    let (mut vi, _video_state, _allocator_state, isp_state) = open_session();
+    let before = isp_state.lock().expect("isp").writes.len();
+    assert!(matches!(
+        vi.set_isp_effect(IspEffect::Hue, 51),
+        Err(ViError::Isp(IspError::ControlRejected(_)))
+    ));
+    assert!(matches!(
+        vi.set_isp_blc(101),
+        Err(ViError::Isp(IspError::ControlRejected(_)))
+    ));
+    assert!(matches!(
+        vi.set_isp_wb_type(2),
+        Err(ViError::Isp(IspError::ControlRejected(_)))
+    ));
+    assert!(matches!(
+        vi.set_isp_power_hz(49),
+        Err(ViError::Isp(IspError::ControlRejected(_)))
+    ));
+    assert!(matches!(
+        vi.set_isp_style_id(256),
+        Err(ViError::Isp(IspError::ControlRejected(_)))
+    ));
+    // Every rejection happens before any driver ioctl.
+    assert_eq!(isp_state.lock().expect("isp").writes.len(), before);
+}
+
+#[test]
+fn test_vi_set_day_night_mode_requires_night_subfile() {
+    let (mut vi, _video_state, _allocator_state, _isp_state) = open_session();
+    // fixture_cfg ships only the day subfile.
+    assert!(matches!(
+        vi.set_day_night_mode(true),
+        Err(ViError::Isp(IspError::MissingSubfile { subfile_id: 1 }))
+    ));
+}
+
+#[test]
+fn test_vi_set_isp_blc_delegates_manual_offset_write() {
+    let (mut vi, _video_state, _allocator_state, isp_state) = open_session();
+    let mut profile = vec![0u8; 182];
+    profile[0] = 1; // blc_mode = linkage; the control path must overwrite it.
+    isp_state
+        .lock()
+        .expect("isp")
+        .reads
+        .insert(AK_ISP_VP_GET_BLC, profile);
+    vi.set_isp_blc(10).expect("BLC level 10");
+    // Module 0's startup BB write shares the SET_BLC command; the control
+    // write is the last one.
+    let writes = isp_state.lock().expect("isp").writes.clone();
+    let blc = writes
+        .iter()
+        .rev()
+        .find(|(command, _)| *command == AK_ISP_VP_SET_BLC)
+        .expect("BLC control write")
+        .1
+        .clone();
+    // offset = 10*512/50 = 102 in every manual black-level offset field;
+    // m_blc starts at byte 2 with the offsets at +10 and +16 inside it.
+    assert_eq!(blc[0..2], [0, 0]); // blc_mode = manual
+    assert_eq!(blc[2..4], [1, 0]); // black_level_enable = 1
+    assert_eq!(i16::from_le_bytes([blc[12], blc[13]]), 102);
+    assert_eq!(i16::from_le_bytes([blc[18], blc[19]]), 102);
 }

@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 description = "Hardware-independent core of the Anyka vendor daemon (Phase 6a)"
 
+[[bin]]
+name = "vendor-daemon"
+path = "src/main.rs"
+
 [dependencies]
+anyka-sdk = { path = "../anyka-sdk" }
 libc = "0.2"
 thiserror = "2.0"

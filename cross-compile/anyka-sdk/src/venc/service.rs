@@ -33,7 +33,11 @@ const MAX_ENCODE_ATTEMPTS: usize = 4;
 pub struct EncoderId(usize);
 
 impl EncoderId {
-    /// Zero-based position of the encoder in the `specs` passed to `start`.
+    /// Zero-based position of the encoder in its service's stream table.
+    ///
+    /// `start` and `start_shared` hand out positions in `specs` order, and
+    /// `add_encoder` hands out the next free position. Positions of removed
+    /// streams stay reserved and are never reused.
     pub fn index(self) -> usize {
         self.0
     }
@@ -251,7 +255,10 @@ pub(crate) struct EncodedPayload {
 
 /// Hardware encoder backend owned by the encode worker.
 pub(crate) trait EncodeBackend: Send {
-    fn create_session(&mut self, spec: &EncoderSpec) -> Result<usize, VencError>;
+    /// Create the encoder session at `slot`, growing the session table with
+    /// empty holes as needed. The slot is the stream-table index, so an
+    /// abandoned add cannot shift later sessions.
+    fn create_session(&mut self, slot: usize, spec: &EncoderSpec) -> Result<usize, VencError>;
     fn encode_frame(
         &mut self,
         session: usize,
@@ -260,6 +267,9 @@ pub(crate) trait EncodeBackend: Send {
     ) -> Result<EncodedPayload, VencError>;
     fn request_intra(&mut self, session: usize);
     fn reconfigure(&mut self, session: usize, rc: RcConfig) -> Result<(), VencError>;
+    /// Release one session and its output buffer. Idempotent for unknown or
+    /// already released sessions.
+    fn destroy_session(&mut self, session: usize) -> Result<(), VencError>;
 }
 
 enum ControlMessage {
@@ -271,6 +281,18 @@ enum ControlMessage {
         rc: RcConfig,
         reply: mpsc::SyncSender<Result<(), VencError>>,
     },
+    /// Create one encoder session on the encode worker; the reply carries
+    /// the session's input size.
+    AddEncoder {
+        slot: usize,
+        spec: EncoderSpec,
+        reply: mpsc::SyncSender<Result<usize, VencError>>,
+    },
+    /// Release one encoder session on the encode worker.
+    RemoveEncoder {
+        stream: usize,
+        reply: mpsc::SyncSender<Result<(), VencError>>,
+    },
 }
 
 struct StreamState {
@@ -279,6 +301,9 @@ struct StreamState {
     input: VecDeque<SourceFrame>,
     output: VecDeque<EncodedFrame>,
     dropped_frames: u64,
+    /// Set by `remove_encoder`. The table position is never reused, so old
+    /// handles keep resolving to this tombstone and see `StreamClosed`.
+    retired: bool,
 }
 
 struct ServiceState {
@@ -336,12 +361,21 @@ impl ServiceShared {
         }
         let fatal_message = state.fatal.clone();
         while let Some(control) = state.controls.pop_front() {
-            if let ControlMessage::Reconfigure { reply, .. } = control {
-                let error = match &fatal_message {
-                    Some(message) => VencError::WorkerFailed(message.clone()),
-                    None => VencError::StreamClosed,
-                };
-                let _ = reply.send(Err(error));
+            let error = match &fatal_message {
+                Some(message) => VencError::WorkerFailed(message.clone()),
+                None => VencError::StreamClosed,
+            };
+            match control {
+                ControlMessage::RequestIntra { .. } => {}
+                ControlMessage::Reconfigure { reply, .. } => {
+                    let _ = reply.send(Err(error));
+                }
+                ControlMessage::AddEncoder { reply, .. } => {
+                    let _ = reply.send(Err(error));
+                }
+                ControlMessage::RemoveEncoder { reply, .. } => {
+                    let _ = reply.send(Err(error));
+                }
             }
         }
         drop(state);
@@ -367,6 +401,9 @@ impl ServiceShared {
         }
         let mut pushed = false;
         for stream in &mut state.streams {
+            if stream.retired {
+                continue;
+            }
             if stream.output.len() >= OUTPUT_QUEUE_CAPACITY
                 || stream.input.len() >= INPUT_QUEUE_CAPACITY
             {
@@ -390,15 +427,45 @@ struct Job {
     frame: SourceFrame,
 }
 
-fn process_controls(backend: &mut dyn EncodeBackend, state: &mut ServiceState) {
-    while let Some(control) = state.controls.pop_front() {
-        match control {
-            ControlMessage::RequestIntra { stream } => backend.request_intra(stream),
-            ControlMessage::Reconfigure { stream, rc, reply } => {
-                let result = backend.reconfigure(stream, rc);
-                let _ = reply.send(result);
-            }
+/// A control request dequeued under the state lock but executed without it.
+///
+/// Backend operations can block (session creation in particular); holding the
+/// state lock across them stalls `add_encoder`'s timeout cleanup and shutdown.
+fn process_control(backend: &mut dyn EncodeBackend, control: ControlMessage) {
+    match control {
+        ControlMessage::RequestIntra { stream } => backend.request_intra(stream),
+        ControlMessage::Reconfigure { stream, rc, reply } => {
+            let result = backend.reconfigure(stream, rc);
+            let _ = reply.send(result);
         }
+        ControlMessage::AddEncoder { slot, spec, reply } => {
+            let _ = reply.send(backend.create_session(slot, &spec));
+        }
+        ControlMessage::RemoveEncoder { stream, reply } => {
+            let _ = reply.send(backend.destroy_session(stream));
+        }
+    }
+}
+
+enum NextWork {
+    Control(ControlMessage),
+    Job(Job),
+    Shutdown,
+}
+
+fn next_work(shared: &ServiceShared) -> Result<NextWork, VencError> {
+    let mut state = shared.lock()?;
+    loop {
+        if state.shutdown {
+            return Ok(NextWork::Shutdown);
+        }
+        if let Some(control) = state.controls.pop_front() {
+            return Ok(NextWork::Control(control));
+        }
+        if let Some(job) = next_job(&mut state) {
+            return Ok(NextWork::Job(job));
+        }
+        state = shared.cv.wait(state).map_err(|_| VencError::LockPoisoned)?;
     }
 }
 
@@ -471,9 +538,16 @@ fn capture_worker_inner(mut source: Box<dyn FrameSource>, shared: &ServiceShared
         if shared.is_shutdown() {
             break;
         }
+        let poll_started = Instant::now();
         match source.next_frame(CAPTURE_POLL_TIMEOUT) {
             Ok(Some(frame)) => shared.dispatch(frame),
-            Ok(None) => {}
+            Ok(None) => {
+                // A source may return immediately when capture is inactive;
+                // finish the poll interval so the worker does not busy-spin.
+                if let Some(remaining) = CAPTURE_POLL_TIMEOUT.checked_sub(poll_started.elapsed()) {
+                    std::thread::sleep(remaining);
+                }
+            }
             Err(error) => {
                 shared.fail(&error);
                 result = Err(error);
@@ -499,18 +573,13 @@ fn encode_worker_inner(
     shared: &ServiceShared,
 ) -> Result<(), VencError> {
     loop {
-        let job = {
-            let mut state = shared.lock()?;
-            loop {
-                if state.shutdown {
-                    return Ok(());
-                }
-                process_controls(backend, &mut state);
-                if let Some(job) = next_job(&mut state) {
-                    break job;
-                }
-                state = shared.cv.wait(state).map_err(|_| VencError::LockPoisoned)?;
+        let job = match next_work(shared)? {
+            NextWork::Shutdown => return Ok(()),
+            NextWork::Control(control) => {
+                process_control(backend, control);
+                continue;
             }
+            NextWork::Job(job) => job,
         };
 
         let Job {
@@ -568,12 +637,17 @@ fn encode_worker_inner(
                     return Ok(());
                 }
                 let stream_state = &mut state.streams[stream];
-                stream_state.output.push_back(frame);
-                if stream_state.output.len() >= OUTPUT_QUEUE_CAPACITY {
-                    let dropped = stream_state.input.len() as u64;
-                    stream_state.input.clear();
-                    stream_state.dropped_frames =
-                        stream_state.dropped_frames.saturating_add(dropped);
+                // A stream retired while this picture was in flight drops the
+                // encoded frame instead of queueing it; the input lease was
+                // released when the job was popped or at retirement.
+                if !stream_state.retired {
+                    stream_state.output.push_back(frame);
+                    if stream_state.output.len() >= OUTPUT_QUEUE_CAPACITY {
+                        let dropped = stream_state.input.len() as u64;
+                        stream_state.input.clear();
+                        stream_state.dropped_frames =
+                            stream_state.dropped_frames.saturating_add(dropped);
+                    }
                 }
                 drop(state);
                 shared.cv.notify_all();
@@ -624,6 +698,34 @@ impl FrameSource for ViSource {
     }
 }
 
+/// Frame source for a service sharing a daemon-managed capture.
+///
+/// Capture on/off is owned by the daemon, so this source never toggles it;
+/// a capture that is off is an idle poll, not a failure.
+struct SharedViSource {
+    vi: Vi,
+}
+
+impl FrameSource for SharedViSource {
+    fn start(&mut self) -> Result<(), VencError> {
+        // Capture is daemon-owned in shared mode.
+        Ok(())
+    }
+
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<SourceFrame>, VencError> {
+        match self.vi.get_frame(timeout) {
+            Ok(frame) => Ok(Some(SourceFrame::from_vi_frame(frame))),
+            // Capture off is an idle poll for a shared service, not fatal.
+            Err(ViError::Timeout(_) | ViError::CaptureInactive) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn stop(&mut self) -> Result<(), VencError> {
+        Ok(())
+    }
+}
+
 /// Output buffer size needed for one encoded picture.
 ///
 /// The allocation is half the luma area, at least 128 KiB, rounded up to an
@@ -638,8 +740,11 @@ pub fn output_buffer_bytes(video: &EncoderConfig) -> usize {
 struct HantroBackend {
     device: HantroDevice,
     pool: IonPool,
-    sessions: Vec<HantroSession>,
-    outputs: Vec<IonBuffer>,
+    /// Session slots; `None` after `destroy_session`, so live session
+    /// indices never shift while streams come and go.
+    sessions: Vec<Option<HantroSession>>,
+    /// Output buffers paired one-to-one with `sessions`.
+    outputs: Vec<Option<IonBuffer>>,
 }
 
 impl HantroBackend {
@@ -654,12 +759,21 @@ impl HantroBackend {
 }
 
 impl EncodeBackend for HantroBackend {
-    fn create_session(&mut self, spec: &EncoderSpec) -> Result<usize, VencError> {
+    fn create_session(&mut self, slot: usize, spec: &EncoderSpec) -> Result<usize, VencError> {
+        if self.sessions.len() <= slot {
+            self.sessions.resize_with(slot + 1, || None);
+            self.outputs.resize_with(slot + 1, || None);
+        }
+        if self.sessions[slot].is_some() || self.outputs[slot].is_some() {
+            return Err(VencError::WorkerFailed(format!(
+                "encoder slot {slot} is already occupied"
+            )));
+        }
         let session = HantroSession::new(spec.video, spec.rc, &self.pool)?;
         let output = self.pool.alloc(output_buffer_bytes(&spec.video))?;
         let input_bytes = session.input_bytes();
-        self.sessions.push(session);
-        self.outputs.push(output);
+        self.sessions[slot] = Some(session);
+        self.outputs[slot] = Some(output);
         Ok(input_bytes)
     }
 
@@ -672,10 +786,12 @@ impl EncodeBackend for HantroBackend {
         let session_ref = self
             .sessions
             .get_mut(session)
+            .and_then(|slot| slot.as_mut())
             .ok_or(VencError::UnknownEncoder(EncoderId(session)))?;
         let output = self
             .outputs
             .get_mut(session)
+            .and_then(|slot| slot.as_mut())
             .ok_or(VencError::UnknownEncoder(EncoderId(session)))?;
         let done = self
             .device
@@ -695,7 +811,11 @@ impl EncodeBackend for HantroBackend {
     }
 
     fn request_intra(&mut self, session: usize) {
-        if let Some(session) = self.sessions.get_mut(session) {
+        if let Some(session) = self
+            .sessions
+            .get_mut(session)
+            .and_then(|slot| slot.as_mut())
+        {
             session.request_intra();
         }
     }
@@ -704,8 +824,21 @@ impl EncodeBackend for HantroBackend {
         let session = self
             .sessions
             .get_mut(session)
+            .and_then(|slot| slot.as_mut())
             .ok_or(VencError::UnknownEncoder(EncoderId(session)))?;
         Ok(session.reconfigure(rc)?)
+    }
+
+    fn destroy_session(&mut self, session: usize) -> Result<(), VencError> {
+        // Dropping the slots releases the session scratch and the output
+        // buffer back to the ION pool; absent slots are already free.
+        if let Some(slot) = self.sessions.get_mut(session) {
+            *slot = None;
+        }
+        if let Some(slot) = self.outputs.get_mut(session) {
+            *slot = None;
+        }
+        Ok(())
     }
 }
 fn validate_spec_geometry(
@@ -748,6 +881,12 @@ fn validate_spec_geometry(
 pub struct VencService {
     shared: Arc<ServiceShared>,
     threads: Option<WorkerThreads>,
+    /// Channel geometries captured at start; `add_encoder` validates later
+    /// specs against these.
+    geometry: (Resolution, Resolution),
+    /// Whether this service owns VI capture (`start`) or polls a
+    /// daemon-managed capture (`start_shared`).
+    capture_owned: bool,
 }
 
 impl VencService {
@@ -772,20 +911,69 @@ impl VencService {
         let device = HantroDevice::open()?;
         let backend: Box<dyn EncodeBackend> = Box::new(HantroBackend::new(device, pool));
         let source: Box<dyn FrameSource> = Box::new(ViSource { vi });
-        Self::start_with_parts(source, backend, specs)
+        Self::start_with_parts(source, backend, specs, main_geometry, sub_geometry)
     }
 
     fn start_with_parts(
-        mut source: Box<dyn FrameSource>,
-        mut backend: Box<dyn EncodeBackend>,
+        source: Box<dyn FrameSource>,
+        backend: Box<dyn EncodeBackend>,
+        specs: Vec<EncoderSpec>,
+        main_geometry: Resolution,
+        sub_geometry: Resolution,
+    ) -> Result<(Self, Vec<VencStream>), VencError> {
+        Self::start_parts(source, backend, specs, main_geometry, sub_geometry, true)
+    }
+
+    /// Starts a service that polls a daemon-managed capture.
+    ///
+    /// Unlike [`VencService::start`], this service never toggles VI capture:
+    /// the caller owns capture for the daemon and must configure the channel
+    /// geometry and start capture itself. The service polls frames and treats
+    /// a capture that is off mid-run as idle (no frame, no error). Encoder
+    /// specs are validated against the channel geometry before the Hantro
+    /// core is opened; empty specs or geometry mismatches return an error
+    /// without leaving workers running. More encoders can be attached later
+    /// with [`VencService::add_encoder`].
+    pub fn start_shared(
+        vi: Vi,
+        pool: IonPool,
         specs: Vec<EncoderSpec>,
     ) -> Result<(Self, Vec<VencStream>), VencError> {
         if specs.is_empty() {
             return Err(VencError::NoEncoders);
         }
+        let (main_geometry, sub_geometry) = vi.channel_geometry()?;
+        validate_spec_geometry(&specs, main_geometry, sub_geometry)?;
+        let device = HantroDevice::open()?;
+        let backend: Box<dyn EncodeBackend> = Box::new(HantroBackend::new(device, pool));
+        let source: Box<dyn FrameSource> = Box::new(SharedViSource { vi });
+        Self::start_shared_with_parts(source, backend, specs, main_geometry, sub_geometry)
+    }
+
+    fn start_shared_with_parts(
+        source: Box<dyn FrameSource>,
+        backend: Box<dyn EncodeBackend>,
+        specs: Vec<EncoderSpec>,
+        main_geometry: Resolution,
+        sub_geometry: Resolution,
+    ) -> Result<(Self, Vec<VencStream>), VencError> {
+        Self::start_parts(source, backend, specs, main_geometry, sub_geometry, false)
+    }
+
+    fn start_parts(
+        mut source: Box<dyn FrameSource>,
+        mut backend: Box<dyn EncodeBackend>,
+        specs: Vec<EncoderSpec>,
+        main_geometry: Resolution,
+        sub_geometry: Resolution,
+        capture_owned: bool,
+    ) -> Result<(Self, Vec<VencStream>), VencError> {
+        if specs.is_empty() {
+            return Err(VencError::NoEncoders);
+        }
         let mut input_sizes = Vec::with_capacity(specs.len());
-        for spec in &specs {
-            input_sizes.push(backend.create_session(spec)?);
+        for (slot, spec) in specs.iter().enumerate() {
+            input_sizes.push(backend.create_session(slot, spec)?);
         }
         let mut streams = Vec::with_capacity(specs.len());
         for (spec, input_bytes) in specs.iter().zip(input_sizes) {
@@ -795,10 +983,13 @@ impl VencService {
                 input: VecDeque::new(),
                 output: VecDeque::new(),
                 dropped_frames: 0,
+                retired: false,
             });
         }
         let shared = Arc::new(ServiceShared::new(streams));
-        source.start()?;
+        if capture_owned {
+            source.start()?;
+        }
         let capture_shared = Arc::clone(&shared);
         let capture = spawn_worker("venc-capture", move || {
             capture_worker(source, capture_shared)
@@ -813,7 +1004,11 @@ impl VencService {
                 Ok(handle) => handle,
                 Err(source) => {
                     let _ = shared.begin_shutdown(None);
-                    if let Ok(mut exit) = capture.join() {
+                    // Join the capture worker in both modes: a shared-mode
+                    // spawn failure must not leave a thread holding a Vi clone.
+                    if let Ok(mut exit) = capture.join()
+                        && capture_owned
+                    {
                         let _ = exit.source.stop();
                     }
                     return Err(VencError::Spawn {
@@ -835,6 +1030,8 @@ impl VencService {
             Self {
                 shared,
                 threads: Some(WorkerThreads { capture, encode }),
+                geometry: (main_geometry, sub_geometry),
+                capture_owned,
             },
             handles,
         ))
@@ -857,8 +1054,9 @@ impl VencService {
             Err(_) => (None, Err(VencError::WorkerPanicked { role: "capture" })),
         };
         let stop_result = match source.as_mut() {
-            Some(source) => source.stop(),
-            None => Ok(()),
+            // A shared service never owns capture, so it never toggles it.
+            Some(source) if self.capture_owned => source.stop(),
+            _ => Ok(()),
         };
         if let Ok(mut state) = self.shared.state.lock() {
             state.shutdown = true;
@@ -872,6 +1070,146 @@ impl VencService {
         encode_result?;
         capture_result?;
         stop_result
+    }
+
+    /// Signals the workers to wind down and drops the join handles without
+    /// waiting for the workers.
+    ///
+    /// Unlike [`VencService::stop`], this never blocks: the workers observe
+    /// the shutdown signal and finish in the background, releasing their
+    /// queued frames and backend sessions asynchronously. Handles created
+    /// from this service return [`VencError::StreamClosed`] once the workers
+    /// have wound down. Dropping the service afterwards has nothing left to
+    /// join.
+    pub fn detach(mut self) {
+        let _ = self.shared.begin_shutdown(None);
+        self.threads = None;
+    }
+
+    /// Attaches one more encoder to this service.
+    ///
+    /// The spec is validated against the service's channel geometries, the
+    /// encode worker creates the session, and the returned handle consumes
+    /// frames from that session. New streams are appended to the end of the
+    /// service's stream table, so positions handed out by `start` and
+    /// `start_shared` are never reused and positions of removed streams stay
+    /// reserved. Returns [`VencError::StreamClosed`] once the service is
+    /// stopped or shut down, and [`VencError::WorkerFailed`] if the encode
+    /// worker has already failed.
+    pub fn add_encoder(&mut self, spec: EncoderSpec) -> Result<VencStream, VencError> {
+        validate_spec_geometry(&[spec], self.geometry.0, self.geometry.1)?;
+        let channel = spec.channel;
+        let (reply, response) = mpsc::sync_channel(1);
+        let index = {
+            let mut state = self.shared.lock()?;
+            if let Some(message) = &state.fatal {
+                return Err(VencError::WorkerFailed(message.clone()));
+            }
+            if state.shutdown {
+                return Err(VencError::StreamClosed);
+            }
+            let index = state.streams.len();
+            state.controls.push_back(ControlMessage::AddEncoder {
+                slot: index,
+                spec,
+                reply,
+            });
+            index
+        };
+        self.shared.cv.notify_all();
+        let input_bytes = match response.recv_timeout(CONTROL_TIMEOUT) {
+            Ok(result) => result?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.retire_orphan_session(index);
+                return Err(VencError::Timeout(CONTROL_TIMEOUT));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(VencError::WorkerFailed(
+                    "encoder worker stopped before replying".into(),
+                ));
+            }
+        };
+        {
+            let mut state = self.shared.lock()?;
+            if state.shutdown {
+                // The session is released when the backend drops with the
+                // worker; no table entry is added for a closed service.
+                return Err(VencError::StreamClosed);
+            }
+            debug_assert_eq!(state.streams.len(), index);
+            state.streams.push(StreamState {
+                channel,
+                input_bytes,
+                input: VecDeque::new(),
+                output: VecDeque::new(),
+                dropped_frames: 0,
+                retired: false,
+            });
+        }
+        self.shared.cv.notify_all();
+        Ok(VencStream {
+            id: EncoderId(index),
+            channel,
+            shared: Arc::clone(&self.shared),
+        })
+    }
+
+    /// Detaches one encoder stream from this service.
+    ///
+    /// The stream's handle methods return [`VencError::StreamClosed`], its
+    /// queued frames are released, and the encode worker frees the session
+    /// and its output buffer. Other streams keep encoding undisturbed. The
+    /// stream's position in the service's stream table stays reserved and is
+    /// never handed out again. Returns [`VencError::UnknownEncoder`] for ids
+    /// never assigned or already removed, and [`VencError::StreamClosed`]
+    /// once the service is stopped or shut down.
+    pub fn remove_encoder(&mut self, id: EncoderId) -> Result<(), VencError> {
+        let index = id.index();
+        let (reply, response) = mpsc::sync_channel(1);
+        {
+            let mut state = self.shared.lock()?;
+            if let Some(message) = &state.fatal {
+                return Err(VencError::WorkerFailed(message.clone()));
+            }
+            if state.shutdown {
+                return Err(VencError::StreamClosed);
+            }
+            match state.streams.get_mut(index) {
+                Some(stream) if !stream.retired => {
+                    stream.retired = true;
+                    stream.input.clear();
+                    stream.output.clear();
+                }
+                _ => return Err(VencError::UnknownEncoder(id)),
+            }
+            state.controls.push_back(ControlMessage::RemoveEncoder {
+                stream: index,
+                reply,
+            });
+        }
+        self.shared.cv.notify_all();
+        match response.recv_timeout(CONTROL_TIMEOUT) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(VencError::Timeout(CONTROL_TIMEOUT)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(VencError::WorkerFailed(
+                "encoder worker stopped before replying".into(),
+            )),
+        }
+    }
+
+    /// Queue a removal for a session the worker may still create after an
+    /// add reply timed out. The reply receiver is dropped immediately, so the
+    /// worker's result goes nowhere; the queued removal retires the orphan
+    /// once the pending addition is processed.
+    fn retire_orphan_session(&self, session: usize) {
+        let (reply, _) = mpsc::sync_channel(1);
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.controls.push_back(ControlMessage::RemoveEncoder {
+                stream: session,
+                reply,
+            });
+        }
+        self.shared.cv.notify_all();
     }
 }
 
@@ -914,6 +1252,9 @@ impl VencStream {
         let mut state = self.shared.lock()?;
         let index = self.checked_index(&state)?;
         loop {
+            if state.streams[index].retired {
+                return Err(VencError::StreamClosed);
+            }
             if let Some(frame) = state.streams[index].output.pop_front() {
                 drop(state);
                 self.shared.cv.notify_all();
@@ -943,6 +1284,9 @@ impl VencStream {
     pub fn try_recv(&self) -> Result<Option<EncodedFrame>, VencError> {
         let mut state = self.shared.lock()?;
         let index = self.checked_index(&state)?;
+        if state.streams[index].retired {
+            return Err(VencError::StreamClosed);
+        }
         if let Some(frame) = state.streams[index].output.pop_front() {
             drop(state);
             self.shared.cv.notify_all();
@@ -961,6 +1305,9 @@ impl VencStream {
     pub fn request_intra(&self) -> Result<(), VencError> {
         let mut state = self.shared.lock()?;
         let index = self.checked_index(&state)?;
+        if state.streams[index].retired {
+            return Err(VencError::StreamClosed);
+        }
         if let Some(message) = &state.fatal {
             return Err(VencError::WorkerFailed(message.clone()));
         }
@@ -995,6 +1342,9 @@ impl VencStream {
         {
             let mut state = self.shared.lock()?;
             let index = self.checked_index(&state)?;
+            if state.streams[index].retired {
+                return Err(VencError::StreamClosed);
+            }
             if let Some(message) = &state.fatal {
                 return Err(VencError::WorkerFailed(message.clone()));
             }
@@ -1025,12 +1375,9 @@ impl VencStream {
         self.shared
             .state
             .lock()
-            .map(|state| {
-                state
-                    .streams
-                    .get(self.id.index())
-                    .map(|stream| stream.dropped_frames)
-                    .unwrap_or(0)
+            .map(|state| match state.streams.get(self.id.index()) {
+                Some(stream) if !stream.retired => stream.dropped_frames,
+                _ => 0,
             })
             .unwrap_or(0)
     }

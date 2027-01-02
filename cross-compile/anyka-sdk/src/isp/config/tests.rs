@@ -5,7 +5,7 @@ use crate::isp::modules::{
     MODULE_HEADER_SIZE, MODULE_MAX_SIZE, MODULE_SPECS, SENSOR_MODULE_ID, spec,
 };
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const SENSOR_ID: u32 = 0x1084;
 const STYLE_ID: u8 = 0;
@@ -66,12 +66,21 @@ fn subfile(id: u8, version: u32, fill: u8, sensor_regs: &[u8]) -> Vec<u8> {
     subfile_with_modules(id, version, modules, sensor_regs)
 }
 
+fn parse_day(file: &[u8], message: &str) -> DayConfig {
+    let subfiles = parse_config(file, SENSOR_ID, STYLE_ID).expect(message);
+    let (_, day) = subfiles
+        .into_iter()
+        .find(|(id, _)| *id == 0)
+        .expect("day subfile");
+    day
+}
+
 #[test]
 fn test_parse_config_selects_day_subfile() {
     let regs = [0x11, 0x22, 0x33, 0x44];
     let mut file = subfile(0, 4, 0xAA, &regs);
     file.extend_from_slice(&subfile(1, 4, 0xBB, &regs));
-    let day = parse_config(&file, SENSOR_ID, STYLE_ID).expect("day config");
+    let day = parse_day(&file, "day config");
     assert_eq!(day.version, 4);
     assert_eq!(day.modules.len(), 24);
     for (index, module) in day.modules.iter().enumerate() {
@@ -189,7 +198,7 @@ fn test_parse_config_accepts_v3_short_modules() {
         .map(|spec| module_block(spec.id, spec.len, 0xBB))
         .collect();
     file.extend_from_slice(&subfile_with_modules(1, 3, night_modules, &regs));
-    let day = parse_config(&file, SENSOR_ID, STYLE_ID).expect("v3 short module");
+    let day = parse_day(&file, "v3 short module");
     assert_eq!(day.version, 3);
     assert_eq!(day.modules[0].bytes.len(), 8);
 }
@@ -315,7 +324,7 @@ fn test_parse_config_selects_day_second_subfile() {
     let regs = [0x11, 0x22, 0x33, 0x44];
     let mut file = subfile(1, 4, 0xAA, &regs);
     file.extend_from_slice(&subfile(0, 4, 0xBB, &regs));
-    let day = parse_config(&file, SENSOR_ID, STYLE_ID).expect("second-subfile day config");
+    let day = parse_day(&file, "second-subfile day config");
     assert_eq!(day.modules[0].bytes[4], 0xBB);
 }
 
@@ -327,7 +336,7 @@ fn test_parse_config_accepts_subfile_padding() {
     file[36..40].copy_from_slice(&declared.to_le_bytes());
     file.extend_from_slice(&[0x5A; 8]);
     file.extend_from_slice(&subfile(1, 4, 0xBB, &regs));
-    let day = parse_config(&file, SENSOR_ID, STYLE_ID).expect("padded config");
+    let day = parse_day(&file, "padded config");
     assert_eq!(day.modules[0].bytes[4], 0xAA);
 }
 
@@ -372,4 +381,51 @@ fn test_sensor_interface_defaults_to_dvp_when_absent() {
     ));
     assert!(candidate_matches("isp_gc1084.conf", ""));
     assert!(candidate_matches("isp_mipi_1_x.conf", "mipi1"));
+}
+
+#[test]
+fn test_parse_config_retains_day_and_night_subfiles() {
+    let regs = [0x11, 0x22, 0x33, 0x44];
+    let mut file = subfile(0, 4, 0xAA, &regs);
+    file.extend_from_slice(&subfile(1, 4, 0xBB, &regs));
+    let subfiles = parse_config(&file, SENSOR_ID, STYLE_ID).expect("two subfiles");
+    assert_eq!(subfiles.len(), 2);
+    assert_eq!(subfiles[0].0, 0);
+    assert_eq!(subfiles[1].0, 1);
+    assert!(
+        subfiles[0]
+            .1
+            .modules
+            .iter()
+            .all(|module| module.bytes[4..].iter().all(|byte| *byte == 0xAA))
+    );
+    assert!(
+        subfiles[1]
+            .1
+            .modules
+            .iter()
+            .all(|module| module.bytes[4..].iter().all(|byte| *byte == 0xBB))
+    );
+    assert_eq!(subfiles[1].1.sensor_regs, regs);
+}
+
+#[test]
+fn test_sensor_cfg_keeps_subfiles_and_exposes_day_config() {
+    let regs = [0x11, 0x22, 0x33, 0x44];
+    let mut file = subfile(0, 4, 0xAA, &regs);
+    file.extend_from_slice(&subfile(1, 4, 0xBB, &regs));
+    let subfiles = parse_config(&file, SENSOR_ID, STYLE_ID).expect("two subfiles");
+    let cfg = SensorCfg::from_parts(
+        PathBuf::from("/test/isp.conf"),
+        SENSOR_ID,
+        STYLE_ID,
+        subfiles,
+    );
+    assert_eq!(cfg.version(), 4);
+    assert_eq!(cfg.modules().len(), 24);
+    assert!(cfg.modules()[0].bytes[4..].iter().all(|byte| *byte == 0xAA));
+    assert_eq!(cfg.sensor_regs(), regs);
+    let night = cfg.subfile(1).expect("night subfile");
+    assert!(night.modules[0].bytes[4..].iter().all(|byte| *byte == 0xBB));
+    assert!(cfg.subfile(2).is_none());
 }
