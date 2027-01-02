@@ -190,10 +190,16 @@ fn test_get_error_commands_with_no_error_yet() {
 fn test_unimplemented_known_commands_return_status_error() {
     let ctx = test_context("unimpl");
     let mut backend = Backend::new(ctx.clone());
+    // VENC_SET_CFG_PATH is the C no-op: STATUS_OK, no hardware, no payload.
+    let (status, payload) = reply_of(backend.handle(&ctx, CMD_VENC_SET_CFG_PATH, &[]));
+    assert_eq!(status, STATUS_OK);
+    assert!(payload.is_empty());
     // Commands that reach the handler but are not implemented until later
-    // tasks answer STATUS_ERROR without touching hardware.
+    // tasks answer STATUS_ERROR without touching hardware. The VENC push
+    // commands stay unimplemented until Task 7.
     for command in [
-        CMD_VENC_SET_CFG_PATH,
+        CMD_VENC_START_PUSH,
+        CMD_VENC_STOP_PUSH,
         CMD_OSD_INIT,
         CMD_ISP_SET_BRIGHTNESS,
         CMD_AI_OPEN,

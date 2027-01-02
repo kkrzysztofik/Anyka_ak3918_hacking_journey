@@ -15,22 +15,40 @@ use std::sync::PoisonError;
 
 use anyka_sdk::isp::SensorCfg;
 use anyka_sdk::sys::ion::IonPool;
+use anyka_sdk::venc::{EncoderSpec, VencService};
 use anyka_sdk::vi::Vi;
 
-use crate::handlers::{decode, vi};
+use crate::handlers::{decode, venc, vi};
 use crate::object::ObjectTable;
 use crate::protocol::{
-    CMD_GET_ERROR_NO, CMD_GET_ERROR_STR, CMD_VI_CAPTURE_OFF, CMD_VI_CAPTURE_ON, CMD_VI_CLOSE,
-    CMD_VI_GET_SENSOR_RESOLUTION, CMD_VI_MATCH_SENSOR, CMD_VI_OPEN, CMD_VI_SET_CHANNEL_ATTR,
-    CMD_VI_SET_FLIP_MIRROR, STATUS_ERROR, STATUS_OK,
+    CMD_GET_ERROR_NO, CMD_GET_ERROR_STR, CMD_VENC_CANCEL_STREAM, CMD_VENC_CLOSE, CMD_VENC_OPEN,
+    CMD_VENC_REQUEST_STREAM, CMD_VENC_SET_CFG_PATH, CMD_VENC_SET_IFRAME, CMD_VENC_SET_RC,
+    CMD_VI_CAPTURE_OFF, CMD_VI_CAPTURE_ON, CMD_VI_CLOSE, CMD_VI_GET_SENSOR_RESOLUTION,
+    CMD_VI_MATCH_SENSOR, CMD_VI_OPEN, CMD_VI_SET_CHANNEL_ATTR, CMD_VI_SET_FLIP_MIRROR,
+    STATUS_ERROR, STATUS_OK,
 };
 use crate::server::{CommandContext, CommandHandler, CommandOutcome, ServerExit};
 use crate::sys;
+
+/// Encoder configuration registered by `CMD_VENC_OPEN`, plus the live
+/// stream it owns.
+#[derive(Debug, Clone, Copy)]
+pub struct VencSpec {
+    /// Validated encoder specification; the hardware opens lazily on the
+    /// first `CMD_VENC_REQUEST_STREAM`.
+    pub spec: EncoderSpec,
+    /// The live STREAM token of this encoder, when a stream is active.
+    pub active_stream: Option<u64>,
+}
 
 /// One live hardware object tracked by token.
 pub enum BackendObject {
     /// A sensor video device opened by `CMD_VI_OPEN`.
     Vi(Vi),
+    /// An encoder configuration registered by `CMD_VENC_OPEN`.
+    Venc(VencSpec),
+    /// An encoder stream handle started by `CMD_VENC_REQUEST_STREAM`.
+    Stream(std::sync::Arc<anyka_sdk::venc::VencStream>),
 }
 
 /// The daemon-maintained last error, served by `CMD_GET_ERROR_NO`/`_STR`.
@@ -51,6 +69,14 @@ pub struct Backend {
     pub(crate) sensor_cfg: Option<SensorCfg>,
     pub(crate) ion_pool: Option<IonPool>,
     pub(crate) live_vi: Option<u64>,
+    /// The live encoder service, started by the first
+    /// `CMD_VENC_REQUEST_STREAM` and dropped when its last encoder is
+    /// removed.
+    pub(crate) venc_service: Option<VencService>,
+    /// Registered STREAM tokens mapped to their owning VENC token, in
+    /// registration order; the reverse lookup `CMD_VENC_CANCEL_STREAM`
+    /// needs to clear the owner's active-stream link.
+    pub(crate) stream_owners: Vec<(u64, u64)>,
     pub(crate) last_error: Option<LastError>,
 }
 
@@ -70,6 +96,8 @@ impl Backend {
             sensor_cfg: None,
             ion_pool: None,
             live_vi: None,
+            venc_service: None,
+            stream_owners: Vec::new(),
             last_error: None,
         }
     }
@@ -98,6 +126,13 @@ impl CommandHandler for Backend {
             CMD_VI_CAPTURE_ON => vi::capture(self, payload, command, true),
             CMD_VI_CAPTURE_OFF => vi::capture(self, payload, command, false),
             CMD_VI_SET_FLIP_MIRROR => vi::set_flip_mirror(self, payload),
+            CMD_VENC_SET_CFG_PATH => venc::set_cfg_path(self, payload),
+            CMD_VENC_OPEN => venc::open(self, payload),
+            CMD_VENC_CLOSE => venc::close(self, payload),
+            CMD_VENC_SET_RC => venc::set_rc(self, payload),
+            CMD_VENC_SET_IFRAME => venc::set_iframe(self, payload),
+            CMD_VENC_REQUEST_STREAM => venc::request_stream(self, payload),
+            CMD_VENC_CANCEL_STREAM => venc::cancel_stream(self, payload),
             CMD_GET_ERROR_NO => CommandOutcome::Reply {
                 status: STATUS_OK,
                 payload: decode::error_no_payload(

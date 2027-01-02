@@ -179,9 +179,11 @@ pub(crate) fn sensor_resolution(backend: &mut Backend, payload: &[u8]) -> Comman
         let Ok(vi) = backend.objects.resolve(token, ObjectKind::Vi) else {
             return stale_reply();
         };
-        match vi {
-            BackendObject::Vi(vi) => vi.sensor_resolution(),
-        }
+        let BackendObject::Vi(vi) = vi else {
+            // Unreachable: resolve validated the token kind.
+            return error_reply();
+        };
+        vi.sensor_resolution()
     };
     match result {
         Ok(resolution) => CommandOutcome::Reply {
@@ -210,9 +212,11 @@ pub(crate) fn set_channel_attr(backend: &mut Backend, payload: &[u8]) -> Command
         let Some(attr) = channel_attr_from(values) else {
             return error_reply();
         };
-        match vi {
-            BackendObject::Vi(vi) => vi.set_channel_attr(attr),
-        }
+        let BackendObject::Vi(vi) = vi else {
+            // Unreachable: resolve validated the token kind.
+            return error_reply();
+        };
+        vi.set_channel_attr(attr)
     };
     match result {
         Ok(()) => CommandOutcome::Reply {
@@ -240,14 +244,14 @@ pub(crate) fn capture(
         let Ok(vi) = backend.objects.resolve(token, ObjectKind::Vi) else {
             return stale_reply();
         };
-        match vi {
-            BackendObject::Vi(vi) => {
-                if on {
-                    vi.capture_on()
-                } else {
-                    vi.capture_off()
-                }
-            }
+        let BackendObject::Vi(vi) = vi else {
+            // Unreachable: resolve validated the token kind.
+            return error_reply();
+        };
+        if on {
+            vi.capture_on()
+        } else {
+            vi.capture_off()
         }
     };
     match result {
@@ -274,9 +278,11 @@ pub(crate) fn set_flip_mirror(backend: &mut Backend, payload: &[u8]) -> CommandO
         let Ok(vi) = backend.objects.resolve(token, ObjectKind::Vi) else {
             return stale_reply();
         };
-        match vi {
-            BackendObject::Vi(vi) => vi.set_flip_mirror(flip, mirror),
-        }
+        let BackendObject::Vi(vi) = vi else {
+            // Unreachable: resolve validated the token kind.
+            return error_reply();
+        };
+        vi.set_flip_mirror(flip, mirror)
     };
     match result {
         Ok(()) => CommandOutcome::Reply {
