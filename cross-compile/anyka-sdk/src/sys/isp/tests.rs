@@ -28,3 +28,33 @@ fn test_isp_device_open_reports_missing_path() {
         Ok(_) => panic!("open unexpectedly succeeded"),
     }
 }
+
+// The OSD user-parameter commands and payload were transcribed from
+// cross-compile/vendor-daemon/include/ak_isp_char.h; pin them here.
+#[test]
+fn test_isp_user_param_constants_match_vendor_headers() {
+    assert_eq!(AK_ISP_SET_USER_PARAMS, 0x4004_496d);
+    assert_eq!(AK_ISP_USER_CID_SET_OSD_COLOR_TABLE_ATTR, 0x4005_490a);
+    assert_eq!(
+        AK_ISP_USER_CID_SET_MAIN_CHANNEL_OSD_CONTEXT_ATTR,
+        0x4005_490b
+    );
+    assert_eq!(
+        AK_ISP_USER_CID_SET_SUB_CHANNEL_OSD_CONTEXT_ATTR,
+        0x4005_490c
+    );
+    assert_eq!(AK_ISP_USER_CID_SET_MAIN_CHANNEL_OSD_MEM_ATTR, 0x4005_490d);
+    assert_eq!(AK_ISP_USER_CID_SET_SUB_CHANNEL_OSD_MEM_ATTR, 0x4005_490e);
+}
+
+#[test]
+fn test_isp_user_param_is_132_bytes() {
+    assert_eq!(size_of::<IspUserParam>(), 132);
+    assert_eq!(offset_of!(IspUserParam, id), 0);
+    assert_eq!(offset_of!(IspUserParam, data), 4);
+    let param = IspUserParam {
+        id: AK_ISP_USER_CID_SET_OSD_COLOR_TABLE_ATTR,
+        data: [0; 128],
+    };
+    assert_eq!(param.id, 0x4005_490a);
+}

@@ -220,6 +220,7 @@ impl IspPort for IspDevice {
 
 pub(crate) struct IspSession {
     port: Box<dyn IspPort>,
+    device: Option<IspDevice>,
     _cfg: SensorCfg,
 }
 
@@ -229,7 +230,14 @@ impl IspSession {
             path: PathBuf::from("/dev/isp_char"),
             source,
         })?;
-        start(cfg, Box::new(device))
+        let handle = device.clone();
+        let (mut session, diagnostics) = start(cfg, Box::new(device))?;
+        session.device = Some(handle);
+        Ok((session, diagnostics))
+    }
+
+    pub(crate) fn user_param_device(&self) -> Option<IspDevice> {
+        self.device.clone()
     }
 
     pub(crate) fn set_3d_nr_ref(&mut self, attr: &Isp3dNrRef) -> Result<(), IspError> {
@@ -285,6 +293,7 @@ pub(crate) fn start(
     Ok((
         IspSession {
             port,
+            device: None,
             _cfg: cfg.clone(),
         },
         diagnostics,

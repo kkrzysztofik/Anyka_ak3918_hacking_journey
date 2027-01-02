@@ -11,6 +11,7 @@ use thiserror::Error;
 
 use crate::isp::{Isp3dNrRef, IspDiagnostic, IspError, IspSession, SensorCfg};
 use crate::sys::ion::{IonBuffer, IonError, IonPool};
+use crate::sys::isp::IspDevice;
 use crate::sys::v4l2::{
     V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_CAP_VIDEO_CAPTURE, V4L2_MEMORY_USERPTR, V4l2Buffer,
     V4l2Device, V4l2Error,
@@ -767,6 +768,20 @@ impl Vi {
             return Err(ViError::InvalidSensorResolution { width, height });
         }
         Ok(Resolution { width, height })
+    }
+
+    /// Returns a handle to the ISP session's shared device for user-parameter
+    /// ioctls such as OSD setup.
+    pub(crate) fn isp_user_param_device(&self) -> io::Result<IspDevice> {
+        let state = self
+            .lock()
+            .map_err(|_| io::Error::other("VI session lock is poisoned"))?;
+        state.isp.user_param_device().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "VI session has no shared ISP device",
+            )
+        })
     }
 
     /// Returns the configured normalized main and sub channel resolutions.
