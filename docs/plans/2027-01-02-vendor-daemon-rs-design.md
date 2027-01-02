@@ -102,7 +102,8 @@ control ownership. `CMD_SHUTDOWN` is lifecycle: reply OK, then stop.
   must produce a different epoch.
 - Write order: reject shutdown/too-large, check `write_seq - read_seq >= 8`
   (set OVERFLOW, return full), mark slot WRITING, copy, barrier, fill slot
-  fields, mark READY, increment `write_seq`. A full ring lets an I-frame evict
+  fields, mark READY, increment `write_seq`. `wall_clock_us` is filled before
+  READY (stricter than C's post-write fill). A full ring lets an I-frame evict
   the oldest READY P/Pi slot and advance `read_seq`; P/Pi overflow is dropped.
 - `Ring::reset` clears sequences, flags, counters, and slot states while
   preserving magic/version/sizes/epoch. `shutdown` sets the SHUTDOWN flag.
@@ -114,7 +115,8 @@ Tokens are 32-bit values carried in a `u64` field: kind bits 3..0, slot index
 bits 9..4, slot generation bits 15..10, low 16 bits of the daemon epoch bits
 31..16. Kinds: none=0, VI=1, VENC=2, AI=3, AENC=4, STREAM=5. The table has 64
 slots; generation increments on every allocation. Resolution validates kind,
-full epoch low-16 match, live slot, and slot generation in that order.
+full epoch low-16 match, live slot, stored slot kind, and slot generation in
+that order. The stored-kind check is intentional hardening beyond C.
 
 ### Push timestamps and stream mapping
 
@@ -180,9 +182,11 @@ pub enum ServerExit { CleanShutdown, Crash }
 
 - `bind` creates the ring and the three listeners, so tests can connect before
   `run`; the ring epoch is fixed at bind.
-- `HELLO` and `SHUTDOWN` are handled by the core; all known other commands are
-  passed to the handler after control-client enforcement. Unknown commands get
-  `STATUS_ERROR` without calling the handler.
+- `HELLO` and `SHUTDOWN` are handled by the core, as are the VPSS no-ops
+  (`VPSS_INIT`/`VPSS_DESTROY` reply `STATUS_OK`) and reserved VENC pull commands
+  (`VENC_GET_STREAM`/`VENC_RELEASE_STREAM` reply `STATUS_ERROR`). All other
+  known commands are passed to the handler after control-client enforcement.
+  Unknown commands get `STATUS_ERROR` without calling the handler.
 - The handler owns its object table (with whatever hardware/backend object type
   it needs) so the core does not depend on handler representation. 6b creates
   it from `server.context().ring` epoch.
@@ -192,9 +196,11 @@ pub enum ServerExit { CleanShutdown, Crash }
   clears that notification channel.
 - The 6b binary will map `Crash` to immediate process exit; the 6a library
   returns it so host tests can assert the event loop stopped.
-- `FrameNotifier` accepts at most one frame client per main/sub socket, rejects
-  extras, and writes the 20-byte notification on the matching channel; audio
-  stream notifications use the main channel. No client is a successful no-op.
+- `MAX_CLIENTS` limits control and frame clients together, matching C's shared
+  `fds[]` cap. `FrameNotifier` accepts at most one frame client per main/sub
+  socket, rejects extras, and writes the 20-byte notification on the matching
+  channel; audio stream notifications use the main channel. No client is a
+  successful no-op.
 - Ring creation failure is fatal for the server (the C daemon continues
   socket-only, but the modern client rejects a zero epoch; failing early is
   simpler and safer).
@@ -203,7 +209,7 @@ pub enum ServerExit { CleanShutdown, Crash }
 
 - `src/main.rs`, logging setup/redirection and `VENDOR_DAEMON_*` environment
   handling, signal handling, and heartbeat.
-- All hardware command payloads/handlers, including the VPSS no-op responses.
+- All hardware command payloads/handlers.
 - Push worker threads, no-data exit, heartbeat, sound parsing/worker, and the
   full I-frame/P-frame overflow notification policy (6a provides the ring
   primitives and clock state machines).
@@ -217,8 +223,9 @@ tests cover:
 
 - protocol constants/frame notification encoding and command classification;
 - request/response framing, HELLO/SHUTDOWN, control-client promotion and
-  rejection, oversized-request crash, control-client EOF crash, frame-client
-  EOF survival, and 20-byte notifications on main/sub (audio via main);
+  rejection, core VPSS/reserved replies, MAX_CLIENTS, oversized-request crash,
+  control-client EOF crash, frame-client EOF survival, and 20-byte
+  notifications on main/sub (audio via main);
 - ring layout matches the onvif-rust constants, fresh/recreated epochs, write
   ordering, overflow, I-frame eviction of P/Pi, reset, shutdown, and clean
   unlink;
@@ -230,3 +237,64 @@ tests cover:
 The existing 63 `onvif-rust` IPC tests and C daemon host tests are the
 compatibility oracle; 6a reproduces their pinned constants and adds server
 integration tests against a fake handler backend.
+
+## Implementation outcome
+
+Implemented on 2027-01-02 on branch `feat/vendor-daemon-rs` (base `4bb719ee`).
+Code commits: `682a928a` (protocol), `bebf97af` (ring), `32135e27` (objects),
+`12a224fd` (push clocks), `3d45747f` (server), parent fixes `796bc094`, and
+Claude-review fixes `c52e8341`. Docs: `ba9ed44c` (plan), `3d281f67` (approval),
+and this outcome update.
+
+Host validation at `c52e8341`: 64 `vendor-daemon-rs` tests pass, the merged
+`anyka-sdk` baseline is 262 passing, `fmt --check`, clippy
+`--all-targets -D warnings`, rustdoc `-D warnings`, and the ARM release library
+build all pass. Server tests passed 10 consecutive runs. No binary, SDK
+dependency, hardware path, or deployment change was added, so 6a has no camera
+gate.
+
+### Delivered
+
+- `protocol`: all command ids, lifecycle/known classification, little-endian
+  request/response framing, 20-byte frame notifications, status/socket constants.
+- `ring`: 64-byte header + 8 x 256 KiB slots, fresh `/dev/urandom` epoch,
+  atomic shared fields (state, sequences, flags, counters), volatile slot
+  metadata, CAS-based P/Pi eviction with a relative `read_seq` advance, reset,
+  shutdown, unlink-on-drop, and `Ring::leak` for a future wedged-worker exit.
+- `object`: 64-slot token table with kind, epoch low-16, live-slot, stored-kind,
+  and generation validation; generation bumps on every allocation.
+- `push`: video/audio timestamp normalization and stream mapping, including the
+  C `test_push_slots` expectations.
+- `server`/`sys`: three listeners with backlog 4, poll loop, control-client
+  lifecycle, combined `MAX_CLIENTS`, core replies for HELLO/SHUTDOWN/VPSS and
+  reserved VENC commands, frame notification channels, and bounded host tests.
+
+### Deviations and decisions
+
+- Ring structs use `#[repr(C)]` rather than packed attributes; field offsets
+  and sizes are identical to C and individually test-pinned.
+- The C video clock underflows its unsigned anchor subtraction when the raw
+  timestamp jumps backward before a wrap, so that case saturates and takes the
+  forward clamp (+ the current sane interval) rather than the 1 ms backward
+  branch. Rust matches C and pins the `500 -> 499 -> 67` case. The 1 ms branch
+  applies to equal timestamps or candidates that are at/below the last output
+  without the unsigned underflow.
+- C's eviction advances `read_seq` by one relative to the live value (not to
+  the evicted slot index) and may skip an earlier I/B frame; Rust matches and
+  tests this behavior.
+- Rust validates the live slot's stored kind in addition to the token kind.
+- `wall_clock_us` is stamped before READY; C stamps it after the slot is
+  visible. Rust's order is intentionally stricter.
+- 6a cleans up sockets and the ring on both exit paths so host tests are
+  deterministic and no worker threads exist. C's crash path uses `_exit` and
+  leaves cleanup to the OS. 6b must decide whether to preserve true crash-only
+  cleanup and use `Ring::leak` for a wedged worker.
+- `sys::unix_listener` uses a small libc wrapper to preserve the C backlog of 4;
+  the unsafe boundary stays confined to `ring` and `sys`.
+
+### Remaining for 6b/6c
+
+Hardware handlers and missing SDK surface, push/sound workers, the daemon
+binary with logging/signals/heartbeat, on-camera probes, slot-B A/B cutover,
+and 24-hour soak. The implementation plan remains in the repository until
+explicit permission to delete it is granted.
