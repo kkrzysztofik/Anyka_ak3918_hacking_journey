@@ -415,7 +415,7 @@ permission to delete it.
 
 ### Final gates
 
-- `anyka-sdk`: **321 tests passed**; `cargo fmt --check`, clippy
+- `anyka-sdk`: **327 tests passed**; `cargo fmt --check`, clippy
   `--all-targets -D warnings`, rustdoc `-D warnings`, host examples, and ARM
   release lib + examples all pass.
 - `vendor-daemon-rs`: **188 tests passed**; fmt, clippy, rustdoc, and the ARM
@@ -470,11 +470,13 @@ directory (probe logs, daemon start/stop logs, diagnostics JSON).
   logged `vendor-daemon exiting cleanly`, removed all three sockets and the
   ring, and exited without a reboot. A short `HELLO` client disconnect also
   exited the daemon, which is the intended crash-only rule and matches C.
-- Production restore: C `vendor-daemon` and onvif-rust were re-enabled; final
-  `/api/diagnostics` was HTTP 200, `status: healthy`,
-  `degraded_services: []`, with fresh stream frame age. The supervisor config
-  has both services enabled again. Test helper binaries may remain under
-  `/tmp` until the next reboot.
+- Production restore: C `vendor-daemon` and onvif-rust were re-enabled and
+  the camera rebooted to clear transient `/tmp` test state. After boot both
+  services auto-started from the restored supervisor config; `/api/diagnostics`
+  was HTTP 200 with `status: healthy` and `degraded_services: []`, and
+  `/tmp/vd_heartbeat` advanced 600 -> 900 in 10 s. A stale heartbeat left by a
+  manual daemon swap can otherwise trigger the supervisor's video-liveness
+  ladder; 6c should pair restarts or reset this runtime state.
 
 ### Corrections found on hardware
 
@@ -488,3 +490,35 @@ directory (probe logs, daemon start/stop logs, diagnostics JSON).
 - **OSD shutdown order:** `Backend::on_exit` now drops `osd` before stopping
   push workers and detaching VENC, so OSD disable runs while capture is still
   active.
+
+### Review fixes after camera validation
+
+A GitHub Copilot review identified eight issues; all were fixed and covered by
+the final host gates:
+
+- `VencService` now dequeues controls under the state lock and executes backend
+  operations outside it, so `create_session` cannot block `add_encoder`'s timeout
+  cleanup. A regression test keeps session creation blocked and verifies the
+  timeout returns while the create is still pending.
+- `VI_CAPTURE_OFF` drops the OSD session before stopping capture, so normal
+  onvif teardown cannot hit the post-capture ISP disable hang.
+- `isp_probe` marks the night attempt before switching, so cleanup attempts the
+  day restore after a partial switch failure.
+- Hue, saturation, brightness, and contrast commit their cached offsets only
+  after the driver write succeeds; four failed-write/retry tests pin this.
+- A day/night switch invalidates the cached BLC profile/manual state after the
+  new BLC module is written; a regression test confirms a later level-0 call
+  caches the new profile instead of restoring the old mode's profile.
+- The capture worker paces an immediate `Ok(None)` poll by the remaining poll
+  interval, preventing busy-spin while shared capture is inactive; a test uses
+  an immediately idle source and checks the poll count.
+- The clean-shutdown and active-slot idempotence tests now use a source that
+  stays alive until stopped, removing scheduler-dependent outcomes.
+
+Final post-review camera rerun on the rebuilt ARM binaries passed:
+`venc_probe` (25 main and 25 sub frames, 0 drops, ION restored) and
+`isp_probe` (`lum_factor=249`) both succeeded. A fresh Rust daemon/onvif pair
+reported `status: healthy`, `degraded_services: []`, decoded main (H.264 720p
++ AAC) and sub (H.264 360p) streams, pushed 313 audio frames, and exited
+cleanly on SIGTERM with sockets and ring removed. Production then returned to
+the C daemon as described above.
