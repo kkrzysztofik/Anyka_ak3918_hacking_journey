@@ -102,15 +102,16 @@ fn pcm_frame(samples: usize, timestamp_ms: u64) -> PcmFrame {
 
 #[test]
 fn test_warmup_sample_count_is_360ms() {
-    assert_eq!(warmup_sample_count(16000), 5760);
-    assert_eq!(warmup_sample_count(8000), 2880);
-    assert_eq!(warmup_sample_count(44100), 15876);
-    assert_eq!(warmup_sample_count(48000), 17280);
+    assert_eq!(warmup_sample_count(16000, 1), 5760);
+    assert_eq!(warmup_sample_count(8000, 1), 2880);
+    assert_eq!(warmup_sample_count(44100, 1), 15876);
+    assert_eq!(warmup_sample_count(48000, 1), 17280);
+    assert_eq!(warmup_sample_count(16000, 2), 11520);
 }
 
 #[test]
 fn test_warmup_discard_spans_partial_frames() {
-    let mut discard = WarmupDiscard::new(16000); // 5760 samples
+    let mut discard = WarmupDiscard::new(16000, 1); // 5760 samples
     // A frame shorter than the remainder yields nothing.
     assert!(discard.take(&vec![1i16; 1000]).is_empty());
     assert_eq!(discard.remaining(), 4760);
@@ -124,6 +125,17 @@ fn test_warmup_discard_spans_partial_frames() {
     assert_eq!(discard.remaining(), 0);
     // After the warm-up everything passes through.
     assert_eq!(discard.take(&frame).len(), 1000);
+}
+
+#[test]
+fn test_warmup_discard_counts_stereo_channels() {
+    let mut discard = WarmupDiscard::new(16000, 2);
+    assert_eq!(discard.remaining(), 11520);
+    assert!(discard.take(&vec![0i16; 10000]).is_empty());
+    let frame = vec![1i16; 2000];
+    let rest = discard.take(&frame);
+    assert_eq!(rest.len(), 480);
+    assert_eq!(discard.remaining(), 0);
 }
 
 #[test]
@@ -151,7 +163,7 @@ fn test_pre_anchor_drops_do_not_consume_sequence() {
         &ring,
         &FrameNotifier::new(),
         &anchor,
-        16000,
+        WarmupDiscard::new(16000, 1),
     );
     let guard = ring.lock().unwrap_or_else(PoisonError::into_inner);
     assert_eq!(guard.header().write_seq, 1);
@@ -185,7 +197,7 @@ fn test_worker_writes_normalized_frames_with_shared_timestamps() {
         &ring,
         &FrameNotifier::new(),
         &anchor,
-        16000,
+        WarmupDiscard::new(16000, 1),
     );
     let guard = ring.lock().unwrap_or_else(PoisonError::into_inner);
     assert_eq!(guard.header().write_seq, 4);
@@ -229,7 +241,7 @@ fn test_worker_timeout_is_an_idle_poll() {
         &ring,
         &FrameNotifier::new(),
         &anchor,
-        16000,
+        WarmupDiscard::new(16000, 1),
     );
     assert_eq!(
         ring.lock()
@@ -264,7 +276,7 @@ fn test_worker_read_error_keeps_worker_alive() {
         &ring,
         &FrameNotifier::new(),
         &anchor,
-        16000,
+        WarmupDiscard::new(16000, 1),
     );
     let guard = ring.lock().unwrap_or_else(PoisonError::into_inner);
     assert_eq!(guard.header().write_seq, 1);
@@ -305,7 +317,7 @@ fn test_worker_full_ring_drops_silently_without_eviction() {
         &ring,
         &FrameNotifier::new(),
         &anchor,
-        16000,
+        WarmupDiscard::new(16000, 1),
     );
     let guard = ring.lock().unwrap_or_else(PoisonError::into_inner);
     // The audio frame dropped silently: no write, no eviction, and the

@@ -260,7 +260,7 @@ pub(crate) fn start_push(
             return error_reply();
         }
     };
-    let mut chain = AudioChain::new(ai, encoder);
+    let mut chain = AudioChain::new(ai, encoder, channels as u8);
     let ring = Arc::clone(&ctx.ring);
     let frames = ctx.frames.clone();
     let anchor = backend.push.anchor();

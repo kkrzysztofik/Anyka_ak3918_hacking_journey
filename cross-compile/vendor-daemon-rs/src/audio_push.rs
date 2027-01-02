@@ -65,9 +65,10 @@ impl PcmSource for AiRef {
     }
 }
 
-/// The number of PCM samples the 360 ms warm-up discards at `sample_rate`.
-pub fn warmup_sample_count(sample_rate: u32) -> u32 {
-    sample_rate * AUDIO_WARMUP_MS / 1000
+/// The number of interleaved `i16` samples the 360 ms warm-up discards at
+/// `sample_rate` for `channels` (1 or 2).
+pub fn warmup_sample_count(sample_rate: u32, channels: u8) -> u32 {
+    (sample_rate * AUDIO_WARMUP_MS / 1000) * u32::from(channels)
 }
 
 /// Tracks the warm-up discard across partial frames: each [`WarmupDiscard::take`]
@@ -78,10 +79,10 @@ pub struct WarmupDiscard {
 }
 
 impl WarmupDiscard {
-    /// A discard cursor for `sample_rate` Hz capture.
-    pub fn new(sample_rate: u32) -> Self {
+    /// A discard cursor for `sample_rate` Hz capture with `channels`.
+    pub fn new(sample_rate: u32, channels: u8) -> Self {
         Self {
-            remaining: warmup_sample_count(sample_rate) as usize,
+            remaining: warmup_sample_count(sample_rate, channels) as usize,
         }
     }
 
@@ -112,9 +113,8 @@ pub fn run_audio_worker(
     ring: &Mutex<Ring>,
     frames: &FrameNotifier,
     anchor: &MainVideoAnchor,
-    sample_rate: u32,
+    mut warmup: WarmupDiscard,
 ) {
-    let mut warmup = WarmupDiscard::new(sample_rate);
     let mut clock = AudioClock::new();
     let mut seq_no: u32 = 0;
     let mut frames_pushed: u64 = 0;
@@ -216,14 +216,16 @@ pub fn run_audio_worker(
 pub struct AudioChain {
     source: Option<AiRef>,
     encoder: Option<AacEncoder>,
+    channels: u8,
 }
 
 impl AudioChain {
     /// A chain from freshly opened hardware, in open order.
-    pub fn new(ai: Ai, encoder: AacEncoder) -> Self {
+    pub fn new(ai: Ai, encoder: AacEncoder, channels: u8) -> Self {
         Self {
             source: Some(AiRef(ai)),
             encoder: Some(encoder),
+            channels,
         }
     }
 
@@ -240,7 +242,15 @@ impl AudioChain {
         let (Some(source), Some(encoder)) = (self.source.as_mut(), self.encoder.as_mut()) else {
             return;
         };
-        run_audio_worker(stop, source, encoder, ring, frames, anchor, sample_rate);
+        run_audio_worker(
+            stop,
+            source,
+            encoder,
+            ring,
+            frames,
+            anchor,
+            WarmupDiscard::new(sample_rate, self.channels),
+        );
     }
 
     /// Tear the chain down in reverse open order: the encoder first, then
