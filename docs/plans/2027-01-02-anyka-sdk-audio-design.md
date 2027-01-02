@@ -264,9 +264,10 @@ healthy afterward. Evidence is saved under
 Implemented on 2027-01-02 on branch `feat/anyka-sdk-audio` (base `338797d1`).
 Code commits: `64a78d82` (PCM ioctl port), `e721a757` (AI capture), `65932f86`
 (AO playback), `806a7397` (probe), plus parent fixes `40fb3470`, `01acaa95`,
-`94627556`, `be1dc6dd`, and Claude-review fixes `1ae3d3cb`.
+`94627556`, `be1dc6dd`, Claude-review fixes `1ae3d3cb`, and PR-review fixes
+`17f93f1c`.
 
-Host validation at `1ae3d3cb`: 259 tests pass (42 new over the 217-test
+Host validation at `17f93f1c`: 262 tests pass (45 new over the 217-test
 baseline), `cargo fmt --check`, clippy with `--all-targets -D warnings`, rustdoc
 with `-D warnings`, and the ARM release lib/example build all pass. `readelf -d`
 on `audio_probe` lists only `libgcc_s.so.1` and `libc.so.0`; no
@@ -301,7 +302,29 @@ docs and the `write_pcm` chunking contract. Not adopted from the review:
 refactoring the existing owner guards across OSD/VI/ION and adding an
 `actual_rate` accessor solely for probe output.
 
-Still pending at this checkpoint: PR reviewer findings and the final
-post-review camera gate (which must use the final binary). Remaining known
-gaps: stereo AO playback was not exercised with a stereo clip, audio quality
-was not listened to, and 64 kHz/long-duration capture was not tested.
+PR #193 reviewer fixes are in `17f93f1c`: Copilot's five inline findings and
+CodeRabbit's seven inline plus two review-level findings were addressed. The
+probe now rejects empty capture and clips over 4 MiB or below the 4096-byte AO
+output threshold, runs playback setup inside the speaker-cleanup closure,
+checks the 30 s watchdog while feeding, and fails stress on a capture timeout.
+`Ai` retains partially read period bytes across read errors and invalidates the
+cached route after a source ioctl so a device failure re-applies both ioctls;
+`Ao::write_pcm` polls status/resumes and counts bytes after each internal
+4096-byte chunk. Tests cover each new guard. All 12 inline threads have replies
+and a PR-level summary covers the two review-level findings.
+
+Final post-review camera gate (2027-01-02, code `17f93f1c`, `audio_probe`
+SHA-256 `bbd3f3f4f3b2c8052e7c7d5ce060ca04fa106926131cb02b85b3c67874407b4b`,
+`vendor-daemon` stopped and verified gone): live captures at 8 kHz mono, 16 kHz
+mono, 16 kHz stereo, and 48 kHz stereo all decoded on the host as AAC-LC at the
+configured rate/channels (`31/59/27/78` frames, all with `startup_drop_ms=360`);
+`ok.raw` playback expected 2043 ms, elapsed 2119 ms, status FINISHED; 20-cycle
+stress at 8000/1 held fd 4 -> 4 and RSS 452 -> 516 KB. `vendor-daemon` was
+restored (PID 1030, all three sockets) and top-level `/api/diagnostics` reported
+healthy with `degraded_services: []`. Evidence is under
+`.superpowers/sdd/2027-01-02-anyka-sdk-audio/final2-*`.
+
+Remaining known gaps: stereo AO playback was not exercised with a stereo clip,
+audio quality was not listened to, and 64 kHz/long-duration capture was not
+tested. The implementation plan is retained pending explicit permission to
+delete it.
