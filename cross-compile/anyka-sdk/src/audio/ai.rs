@@ -5,6 +5,13 @@
 //! driver in full 2048-byte periods, buffers a pending byte slice, and turns
 //! it into fixed-size frames with the vendor interval/size formula and
 //! timestamp drift correction. No capture thread is spawned.
+//!
+//! # Startup data
+//!
+//! The vendor capture thread discards the first 360 ms of every ADC session
+//! to hide startup settling. This type does not drop samples automatically;
+//! callers feeding a live stream or a quality check should discard about
+//! 360 ms of PCM after [`Ai::start`]. `audio_probe capture` does this.
 
 use std::collections::VecDeque;
 use std::io;
@@ -125,6 +132,7 @@ pub struct Ai {
     started: bool,
     muted: bool,
     applied_source: Option<InputSource>,
+    routing_incomplete: bool,
     pending: Vec<u8>,
     queue: VecDeque<PcmFrame>,
     previous_timestamp: Option<u64>,
@@ -161,6 +169,7 @@ impl Ai {
             started: false,
             muted: false,
             applied_source: None,
+            routing_incomplete: false,
             pending: Vec::new(),
             queue: VecDeque::new(),
             previous_timestamp: None,
@@ -169,6 +178,10 @@ impl Ai {
     }
 
     /// Select the capture source; a muted input sends nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the source or device ioctl fails.
     pub fn set_source(&mut self, source: InputSource) -> Result<(), AudioError> {
         self.config.source = source;
         self.apply_source()
@@ -176,20 +189,36 @@ impl Ai {
 
     /// Set the driver gain; `0` mutes the ADC source, `1..=8` sets driver
     /// gain `volume - 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AudioError::InvalidInputVolume`] when `volume > 8`, or an I/O
+    /// error when a routing or gain ioctl fails. If the device selection fails
+    /// after the source was unmuted, the next start or volume retry routes both
+    /// again.
     pub fn set_volume(&mut self, volume: u8) -> Result<(), AudioError> {
         if volume > MAX_VOLUME {
-            return Err(AudioError::InvalidVolume(volume));
+            return Err(AudioError::InvalidInputVolume(volume));
         }
         if volume == 0 {
             self.port.set_sources(SIGNAL_SRC_MUTE)?;
             self.muted = true;
+            self.applied_source = None;
+            self.routing_incomplete = false;
             return Ok(());
         }
         if self.muted {
             self.port.set_sources(self.config.source.source_value())?;
-            self.port.set_device(self.config.source.device_value())?;
-            self.applied_source = Some(self.config.source);
             self.muted = false;
+            self.applied_source = None;
+            if let Err(error) = self.port.set_device(self.config.source.device_value()) {
+                self.routing_incomplete = true;
+                return Err(AudioError::Io(error));
+            }
+            self.applied_source = Some(self.config.source);
+            self.routing_incomplete = false;
+        } else if self.routing_incomplete {
+            self.apply_source()?;
         }
         self.port.set_gain(i32::from(volume) - 1)?;
         Ok(())
@@ -197,6 +226,17 @@ impl Ai {
 
     /// Configure and start capture. Calling it while already started is a
     /// no-op.
+    ///
+    /// # Startup
+    ///
+    /// The vendor wrapper discards the first 360 ms after starting; this method
+    /// does not. Callers feeding a live stream should discard about 360 ms of
+    /// PCM after `start`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AudioError::RateMismatch`] when the driver reports a rate more
+    /// than 2% from the request, or an I/O error when configuration fails.
     pub fn start(&mut self) -> Result<(), AudioError> {
         if self.started {
             return Ok(());
@@ -205,6 +245,8 @@ impl Ai {
         self.port.pause()?;
         let params = PcmParams {
             rate: self.config.sample_rate,
+            // Vendor parity: send the requested count; the ADC stream is mono
+            // and generate_frames duplicates it for a stereo request.
             channels: u32::from(self.config.channels),
             sample_bits: SAMPLE_BITS,
             period_bytes: PERIOD_BYTES as u32,
@@ -233,6 +275,10 @@ impl Ai {
 
     /// Pause capture and discard pending data. Calling it while stopped is a
     /// no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the pause ioctl fails.
     pub fn stop(&mut self) -> Result<(), AudioError> {
         if !self.started {
             return Ok(());
@@ -247,6 +293,10 @@ impl Ai {
 
     /// Reset the driver buffers and discard pending frames. The started
     /// state is not touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the reset ioctl fails.
     pub fn clear_buffer(&mut self) -> Result<(), AudioError> {
         self.port.reset()?;
         self.pending.clear();
@@ -258,7 +308,8 @@ impl Ai {
     /// Read one frame, waiting up to `timeout` for data.
     ///
     /// `None` waits indefinitely; `Some(Duration::ZERO)` tries once and then
-    /// times out. Pending bytes survive a timeout.
+    /// times out. Pending bytes survive a timeout. Startup samples are returned
+    /// as captured; see the module docs for the vendor's 360 ms discard.
     ///
     /// # Errors
     ///
@@ -310,12 +361,15 @@ impl Drop for Ai {
 impl Ai {
     /// Send the configured source/device when unmuted and not yet applied.
     fn apply_source(&mut self) -> Result<(), AudioError> {
-        if self.muted || self.applied_source == Some(self.config.source) {
+        if self.muted
+            || (!self.routing_incomplete && self.applied_source == Some(self.config.source))
+        {
             return Ok(());
         }
         self.port.set_sources(self.config.source.source_value())?;
         self.port.set_device(self.config.source.device_value())?;
         self.applied_source = Some(self.config.source);
+        self.routing_incomplete = false;
         Ok(())
     }
 

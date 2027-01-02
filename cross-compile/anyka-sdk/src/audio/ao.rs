@@ -95,6 +95,7 @@ pub struct Ao {
     config: AoConfig,
     port: Box<dyn PcmPort>,
     muted: bool,
+    routing_incomplete: bool,
     configured: bool,
     data_sent: u64,
     status: PlayStatus,
@@ -104,6 +105,12 @@ pub struct Ao {
 
 impl Ao {
     /// Open the AO device and claim the process-wide playback owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AudioError::AoAlreadyOpen`] while another [`Ao`] is live,
+    /// [`AudioError::UnsupportedRate`] or [`AudioError::UnsupportedChannels`]
+    /// for an invalid config, or an I/O error when the device cannot be opened.
     pub fn open(config: AoConfig) -> Result<Self, AudioError> {
         validate(&config)?;
         let owner = AoOwner::claim()?;
@@ -121,6 +128,7 @@ impl Ao {
             config,
             port,
             muted: false,
+            routing_incomplete: false,
             configured: false,
             data_sent: 0,
             status: PlayStatus::Ready,
@@ -129,6 +137,10 @@ impl Ao {
     }
 
     /// Enable or disable the speaker path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the speaker ioctl fails.
     pub fn set_speaker(&mut self, enable: bool) -> Result<(), AudioError> {
         self.port.set_speaker(enable)?;
         Ok(())
@@ -136,25 +148,45 @@ impl Ao {
 
     /// Set the driver gain; `0` mutes the DAC source, `1..=6` sets driver
     /// gain `volume - 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AudioError::InvalidOutputVolume`] when `volume > 6`, or an I/O
+    /// error when a routing or gain ioctl fails. If the device selection fails
+    /// after the source was unmuted, the next write or volume retry routes both
+    /// again.
     pub fn set_volume(&mut self, volume: u8) -> Result<(), AudioError> {
         if volume > MAX_VOLUME {
-            return Err(AudioError::InvalidVolume(volume));
+            return Err(AudioError::InvalidOutputVolume(volume));
         }
         if volume == 0 {
             self.port.set_sources(SIGNAL_SRC_MUTE)?;
             self.muted = true;
+            self.routing_incomplete = false;
             return Ok(());
         }
         if self.muted {
             self.port.set_sources(DAC_SOURCE)?;
-            self.port.set_device(PLAY_DEV_HP)?;
             self.muted = false;
+            if let Err(error) = self.port.set_device(PLAY_DEV_HP) {
+                self.routing_incomplete = true;
+                return Err(AudioError::Io(error));
+            }
+            self.routing_incomplete = false;
+        } else if self.routing_incomplete {
+            self.port.set_sources(DAC_SOURCE)?;
+            self.port.set_device(PLAY_DEV_HP)?;
+            self.routing_incomplete = false;
         }
         self.port.set_gain(i32::from(volume) - 1)?;
         Ok(())
     }
 
     /// Reset the driver buffers. Play status and sent count are kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the reset ioctl fails.
     pub fn clear_buffer(&mut self) -> Result<(), AudioError> {
         self.port.reset()?;
         Ok(())
@@ -162,6 +194,18 @@ impl Ao {
 
     /// Write interleaved 16-bit PCM, converting to stereo and chunking the
     /// driver output to 4096 bytes per write.
+    ///
+    /// Callers should pass reasonably small chunks (the probe uses 2048 input
+    /// bytes per call). A single call larger than the 48 KiB driver ring relies
+    /// on the driver draining while bytes are written, because this method only
+    /// polls and resumes playback after every byte has been handed over.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AudioError::InvalidPcm`] for an empty or channel-misaligned
+    /// buffer, [`AudioError::RateMismatch`] on the first write when the driver
+    /// reports a rate more than 2% from the request, and an I/O error when a
+    /// device operation fails.
     pub fn write_pcm(&mut self, pcm: &[i16]) -> Result<(), AudioError> {
         let channels = usize::from(self.config.channels);
         if pcm.is_empty() || !pcm.len().is_multiple_of(channels) {
@@ -177,7 +221,8 @@ impl Ao {
         let mut start = 0;
         while start < pcm.len() {
             let end = (start + chunk_samples).min(pcm.len());
-            let mut chunk = Vec::with_capacity((end - start) * 4);
+            let bytes_per_input_sample = if self.config.channels == 1 { 4 } else { 2 };
+            let mut chunk = Vec::with_capacity((end - start) * bytes_per_input_sample);
             for &sample in &pcm[start..end] {
                 let bytes = sample.to_le_bytes();
                 chunk.extend_from_slice(&bytes);
@@ -207,12 +252,20 @@ impl Ao {
     }
 
     /// Announce the end of a stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the end-of-stream ioctl fails.
     pub fn notice_frame_end(&mut self) -> Result<(), AudioError> {
         self.port.notice_end()?;
         Ok(())
     }
 
     /// Poll and return the driver play status.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the status or resume ioctl fails.
     pub fn play_status(&mut self) -> Result<PlayStatus, AudioError> {
         self.poll_play_status()
     }
@@ -239,11 +292,17 @@ impl Ao {
     /// rate check. Nothing here resumes playback.
     fn configure(&mut self) -> Result<(), AudioError> {
         if self.configured {
+            if !self.muted && self.routing_incomplete {
+                self.port.set_sources(DAC_SOURCE)?;
+                self.port.set_device(PLAY_DEV_HP)?;
+                self.routing_incomplete = false;
+            }
             return Ok(());
         }
         if !self.muted {
             self.port.set_sources(DAC_SOURCE)?;
             self.port.set_device(PLAY_DEV_HP)?;
+            self.routing_incomplete = false;
         }
         self.port.pause()?;
         let params = PcmParams {

@@ -19,8 +19,10 @@ pub enum AudioError {
     UnsupportedChannels(u8),
     #[error("frame interval {0} ms is outside the supported 10..=200 ms range")]
     InvalidFrameInterval(u16),
-    #[error("volume {0} is outside the supported range")]
-    InvalidVolume(u8),
+    #[error("input volume {0} is outside the supported 0..=8 range")]
+    InvalidInputVolume(u8),
+    #[error("output volume {0} is outside the supported 0..=6 range")]
+    InvalidOutputVolume(u8),
     #[error("another audio input is already open")]
     AiAlreadyOpen,
     #[error("another audio output is already open")]

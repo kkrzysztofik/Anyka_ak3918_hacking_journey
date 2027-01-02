@@ -183,7 +183,8 @@ impl PcmPort for DevPcm {
 
     fn set_params(&mut self, params: &PcmParams) -> io::Result<()> {
         // SAFETY: `params` outlives the synchronous ioctl and its `repr(C)`
-        // layout matches the driver's 28-byte `akpcm_pars`.
+        // layout matches the driver's 28-byte `akpcm_pars`. `IOC_SET_PARS` is
+        // `_IOW`, so the driver only reads through the cast pointer.
         self.ioctl(
             IOC_SET_PARS,
             params as *const PcmParams as *mut core::ffi::c_void,

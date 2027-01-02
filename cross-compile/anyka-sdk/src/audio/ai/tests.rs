@@ -14,6 +14,7 @@ struct FakeState {
     data: Vec<u8>,
     read_chunk: usize,
     timers: Vec<u64>,
+    fail_device_once: bool,
 }
 
 /// Lock helper tolerant of poisoned state in tests.
@@ -31,6 +32,7 @@ impl FakeState {
             data: Vec::new(),
             read_chunk: usize::MAX,
             timers: Vec::new(),
+            fail_device_once: false,
         }
     }
 }
@@ -109,7 +111,13 @@ impl PcmPort for FakePort {
     }
 
     fn set_device(&mut self, device: i32) -> io::Result<()> {
-        lock(&self.state).log.push(format!("set_device:{device}"));
+        let mut state = lock(&self.state);
+        if state.fail_device_once {
+            state.fail_device_once = false;
+            state.log.push(format!("set_device:{device}:fail"));
+            return Err(io::Error::other("device failed"));
+        }
+        state.log.push(format!("set_device:{device}"));
         Ok(())
     }
 
@@ -428,7 +436,7 @@ fn test_ai_set_volume_validates_and_restores_source() {
     let mut ai = ai_with(&state, config(8000, 1, 100));
     assert!(matches!(
         ai.set_volume(9),
-        Err(AudioError::InvalidVolume(9))
+        Err(AudioError::InvalidInputVolume(9))
     ));
     assert!(lock(&state).log.is_empty());
     ai.set_volume(0).expect("mute");
@@ -493,6 +501,37 @@ fn test_ai_stop_and_restart() {
         .expect("frame after restart");
     assert_eq!(second.data, (1024..1824).collect::<Vec<i16>>());
     assert_eq!(second.timestamp_ms, 5972);
+}
+
+#[test]
+fn test_ai_zero_read_reports_unexpected_eof() {
+    let state = Arc::new(Mutex::new(FakeState::new()));
+    lock(&state).features.actual_rate = 8_000;
+    lock(&state).data = mono_samples(0..2048);
+    lock(&state).read_chunk = 0;
+    let mut ai = ai_with(&state, config(8000, 1, 100));
+    ai.start().expect("start");
+    match ai.read_frame(Some(Duration::ZERO)) {
+        Err(AudioError::Io(error)) => {
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+        other => panic!("expected UnexpectedEof, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_ai_unmute_device_failure_retries_routing() {
+    let state = Arc::new(Mutex::new(FakeState::new()));
+    let mut ai = ai_with(&state, config(8000, 1, 100));
+    ai.set_volume(0).expect("mute");
+    lock(&state).fail_device_once = true;
+    assert!(matches!(ai.set_volume(1), Err(AudioError::Io(_))));
+    lock(&state).log.clear();
+    ai.set_volume(1).expect("retry");
+    assert_eq!(
+        &lock(&state).log[..],
+        ["set_sources:2", "set_device:1", "set_gain:0"].map(String::from)
+    );
 }
 
 #[test]

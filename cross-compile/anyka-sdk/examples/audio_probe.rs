@@ -28,6 +28,8 @@ const USAGE: &str = concat!(
 const SPK_PA_PATH: &str = "/sys/user-gpio/SPK_PA";
 /// One converted chunk never exceeds this many bytes on the wire.
 const PLAY_CHUNK_BYTES: usize = 2048;
+/// The vendor AI wrapper discards the first 360 ms of each capture session.
+const CAPTURE_DROP_MS: u64 = 360;
 const STRESS_TONE_MS: u64 = 250;
 const STRESS_TONE_HZ: f64 = 440.0;
 const PLAY_WATCHDOG: Duration = Duration::from_secs(30);
@@ -79,6 +81,9 @@ fn capture(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let channels: u8 = parse_arg(&args[1], "channels")?;
     let seconds: u64 = parse_arg(&args[2], "seconds")?;
     let output = PathBuf::from(&args[3]);
+    if !(1..=3600).contains(&seconds) {
+        return Err(invalid_input("seconds must be 1..=3600").into());
+    }
 
     let mut aac_config = AacConfig::new(rate, channels)?;
     aac_config.header_mode = AacHeaderMode::Adts;
@@ -102,15 +107,30 @@ fn capture(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let mut bytes = 0_u64;
     let mut pcm_samples = 0_u64;
     let mut encode_ms = 0_u128;
+    let channels_usize = usize::from(channels);
+    let mut drop_frames = (u64::from(rate) * CAPTURE_DROP_MS / 1000) as usize;
     loop {
         if Instant::now() >= deadline {
             break;
         }
         match ai.read_frame(Some(Duration::from_millis(200))) {
             Ok(frame) => {
-                pcm_samples += frame.data.len() as u64;
+                let frame_frames = frame.data.len() / channels_usize;
+                let skip_samples = if drop_frames >= frame_frames {
+                    drop_frames -= frame_frames;
+                    frame.data.len()
+                } else {
+                    let skip = drop_frames * channels_usize;
+                    drop_frames = 0;
+                    skip
+                };
+                if skip_samples == frame.data.len() {
+                    continue;
+                }
+                let pcm = &frame.data[skip_samples..];
+                pcm_samples += pcm.len() as u64;
                 let started = Instant::now();
-                let packets = encoder.push_pcm(&frame.data)?;
+                let packets = encoder.push_pcm(pcm)?;
                 encode_ms += started.elapsed().as_millis();
                 for packet in packets {
                     out_file.write_all(&packet.data)?;
@@ -133,7 +153,7 @@ fn capture(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     }
     out_file.flush()?;
     println!(
-        "capture: rate={rate} channels={channels} frames={frames} bytes={bytes} pcm_samples={pcm_samples} encode_ms={encode_ms} path={}",
+        "capture: rate={rate} channels={channels} frames={frames} bytes={bytes} pcm_samples={pcm_samples} startup_drop_ms={CAPTURE_DROP_MS} encode_ms={encode_ms} path={}",
         output.display(),
     );
     Ok(())
@@ -244,39 +264,43 @@ fn stress(args: Vec<String>) -> Result<(), Box<dyn Error>> {
 
         let mut ao = Ao::open(AoConfig::new(rate, channels))?;
         ao.set_speaker(true)?;
-        ao.set_volume(1)?;
-        ao.clear_buffer()?;
-        let tone_frames = usize::try_from(u64::from(rate) * STRESS_TONE_MS / 1000)?;
-        let chunk_samples = if channels == 1 { 1024 } else { 2048 };
-        let mut sent = 0_usize;
-        while sent < tone_frames {
-            let end = (sent + chunk_samples).min(tone_frames);
-            let mut chunk = Vec::with_capacity((end - sent) * usize::from(channels));
-            for frame in sent..end {
-                let sample = tone_sample(frame, rate);
-                for _ in 0..usize::from(channels) {
-                    chunk.push(sample);
+        let outcome = (|| -> Result<(), Box<dyn Error>> {
+            ao.set_volume(1)?;
+            ao.clear_buffer()?;
+            let tone_frames = usize::try_from(u64::from(rate) * STRESS_TONE_MS / 1000)?;
+            let chunk_samples = if channels == 1 { 1024 } else { 2048 };
+            let mut sent = 0_usize;
+            while sent < tone_frames {
+                let end = (sent + chunk_samples).min(tone_frames);
+                let mut chunk = Vec::with_capacity((end - sent) * usize::from(channels));
+                for frame in sent..end {
+                    let sample = tone_sample(frame, rate);
+                    for _ in 0..usize::from(channels) {
+                        chunk.push(sample);
+                    }
                 }
+                ao.write_pcm(&chunk)?;
+                sent = end;
             }
-            ao.write_pcm(&chunk)?;
-            sent = end;
-        }
-        ao.notice_frame_end()?;
-        let cycle_start = Instant::now();
-        loop {
-            if cycle_start.elapsed() >= PLAY_WATCHDOG {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "stress playback did not finish within 30 s",
-                )
-                .into());
+            ao.notice_frame_end()?;
+            let cycle_start = Instant::now();
+            loop {
+                if cycle_start.elapsed() >= PLAY_WATCHDOG {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "stress playback did not finish within 30 s",
+                    )
+                    .into());
+                }
+                if ao.play_status()? == PlayStatus::Finished {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
             }
-            if ao.play_status()? == PlayStatus::Finished {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+            Ok(())
+        })();
         let _ = ao.set_speaker(false);
+        outcome?;
         drop(ao);
     }
 

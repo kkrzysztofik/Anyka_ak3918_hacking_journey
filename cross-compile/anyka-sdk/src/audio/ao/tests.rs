@@ -16,6 +16,7 @@ struct FakeState {
     write_chunk: usize,
     written: Vec<u8>,
     fail_write: bool,
+    fail_device_once: bool,
 }
 
 impl FakeState {
@@ -27,6 +28,7 @@ impl FakeState {
             write_chunk: usize::MAX,
             written: Vec::new(),
             fail_write: false,
+            fail_device_once: false,
         }
     }
 }
@@ -111,7 +113,13 @@ impl PcmPort for FakePort {
     }
 
     fn set_device(&mut self, device: i32) -> io::Result<()> {
-        lock(&self.state).log.push(format!("set_device:{device}"));
+        let mut state = lock(&self.state);
+        if state.fail_device_once {
+            state.fail_device_once = false;
+            state.log.push(format!("set_device:{device}:fail"));
+            return Err(io::Error::other("device failed"));
+        }
+        state.log.push(format!("set_device:{device}"));
         Ok(())
     }
 
@@ -215,7 +223,7 @@ fn test_ao_write_pcm_configures_lazily_and_duplicates_mono() {
             "status",
         ]
     );
-    // Mono 1,2,3 duplicated to L/R: 6,4,6,2,4,6 little endian.
+    // Mono samples 1,2,3 duplicated to L/R in little-endian s16.
     assert_eq!(lock(&state).written, [1, 0, 1, 0, 2, 0, 2, 0, 3, 0, 3, 0],);
     // First poll with zero sent bytes leaves DataNotEnough.
     assert_eq!(ao.play_status().expect("status"), PlayStatus::DataNotEnough);
@@ -324,7 +332,7 @@ fn test_ao_set_volume_mutes_and_restores() {
     let before = lock(&state).log.len();
     assert!(matches!(
         ao.set_volume(7),
-        Err(AudioError::InvalidVolume(7)),
+        Err(AudioError::InvalidOutputVolume(7)),
     ));
     assert_eq!(lock(&state).log.len(), before);
 }
@@ -483,6 +491,67 @@ fn test_ao_write_failure_is_reported() {
     assert!(lock(&state).written.is_empty());
     // A failed write must not count toward the sent bytes.
     assert_eq!(ao.data_sent, 0);
+}
+
+#[test]
+fn test_ao_zero_write_reports_write_zero() {
+    let state = Arc::new(Mutex::new(FakeState::new()));
+    lock(&state).features.actual_rate = 8_000;
+    lock(&state).write_chunk = 0;
+    let mut ao = make_ao(
+        FakePort {
+            state: Arc::clone(&state),
+        },
+        config(8000, 1),
+    );
+    match ao.write_pcm(&[1]) {
+        Err(AudioError::Io(error)) => {
+            assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        }
+        other => panic!("expected WriteZero, got {other:?}"),
+    }
+    assert_eq!(ao.data_sent, 0);
+}
+
+#[test]
+fn test_ao_write_pcm_bounds_mono_chunks() {
+    let state = Arc::new(Mutex::new(FakeState::new()));
+    lock(&state).features.actual_rate = 8_000;
+    let input: Vec<i16> = (0..3_000).collect();
+    let mut ao = make_ao(
+        FakePort {
+            state: Arc::clone(&state),
+        },
+        config(8000, 1),
+    );
+    ao.write_pcm(&input).expect("write");
+    let writes: Vec<usize> = lock(&state)
+        .log
+        .iter()
+        .filter_map(|entry| entry.strip_prefix("write:").and_then(|n| n.parse().ok()))
+        .collect();
+    assert_eq!(writes, vec![4096, 4096, 3808]);
+}
+
+#[test]
+fn test_ao_unmute_device_failure_retries_routing() {
+    let state = Arc::new(Mutex::new(FakeState::new()));
+    lock(&state).features.actual_rate = 8_000;
+    let mut ao = make_ao(
+        FakePort {
+            state: Arc::clone(&state),
+        },
+        config(8000, 1),
+    );
+    ao.set_volume(0).expect("mute");
+    lock(&state).fail_device_once = true;
+    assert!(matches!(ao.set_volume(2), Err(AudioError::Io(_))));
+    lock(&state).log.clear();
+    ao.set_volume(2).expect("retry");
+    assert_eq!(
+        &lock(&state).log[..],
+        ["set_sources:4", "set_device:1", "set_gain:1"].map(String::from)
+    );
 }
 
 #[test]

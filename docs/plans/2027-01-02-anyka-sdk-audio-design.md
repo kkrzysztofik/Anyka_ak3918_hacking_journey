@@ -188,10 +188,11 @@ audio_probe stress <rate> <channels> <cycles>
 ```
 
 - `capture` opens AI, selects microphone, clears the buffer, starts capture with
-  the AAC frame interval (`1024 * 1000 / rate` ms), encodes live PCM with
+  the AAC frame interval (`1024 * 1000 / rate` ms), discards the first 360 ms of
+  PCM to match the vendor wrapper's startup policy, encodes live PCM with
   `AacEncoder` in ADTS mode, and flushes on finish. It writes the ADTS file and
-  prints frame/byte/encode-time summary.
-- `play` reads a raw s16le PCM file in 2048-byte chunks, opens AO with the given
+  prints a frame/byte/encode-time summary including `startup_drop_ms=360`.
+- `play` reads a raw s16le PCM file, sends it in 2048-byte chunks, opens AO with the given
   rate/channel count, enables the speaker, sets volume, clears the buffer,
   duplicates mono through `Ao`, calls `notice_frame_end`, and polls
   `play_status` every 10 ms until Finished with a 30 s watchdog. It prints
@@ -200,8 +201,8 @@ audio_probe stress <rate> <channels> <cycles>
   restores it high; this board GPIO policy stays in the probe/daemon, not the SDK.
 - `stress` repeats AI open/source/start/read/stop/drop and AO open/play a 250 ms
   tone/drain/drop several times and prints `/proc/self/fd` count and `VmRSS`
-  before and after. The tone is longer than the 4096-byte threshold so the status
-  machine can reach Finished.
+  before and after; the speaker path is turned off on every exit path. The tone is
+  longer than the 4096-byte threshold so the status machine can reach Finished.
 - Probe errors print to stderr and exit nonzero. The probe does not touch the
   camera network or delete files; it only creates/overwrites the requested AAC
   output.
@@ -231,8 +232,9 @@ healthy afterward. Evidence is saved under
   cutover gate.
 - No separate `Aenc` ring/thread wrapper; `AacEncoder` already provides block
   chunking, header modes, and finish flushing. Push-worker integration is Phase 6.
-- AI is pull-based with no capture thread and no 360 ms startup drop; the driver
-  period buffer absorbs consumer jitter, and callers can drop startup data.
+- AI is pull-based with no capture thread and no automatic 360 ms startup drop;
+  the API documents the vendor policy, and `audio_probe capture` discards the
+  first 360 ms before encoding.
 - AI/AO are single-owner per process, unlike the vendor shared handles.
 - Driver-reported rates more than 2% from the request fail; normal clock
   deviation (the ADC reports 8012 Hz for 8000 Hz and 47348 Hz for 48000 Hz) is
