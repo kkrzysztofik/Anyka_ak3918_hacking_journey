@@ -67,7 +67,7 @@ where
 /// `1` is never done.
 fn enable_amplifier() -> Result<(), Box<dyn Error>> {
     let mut spk = OpenOptions::new().write(true).open(SPK_PA_PATH)?;
-    spk.write_all(&[0])?;
+    spk.write_all(b"0")?;
     Ok(())
 }
 

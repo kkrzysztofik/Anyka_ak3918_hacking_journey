@@ -195,7 +195,7 @@ audio_probe stress <rate> <channels> <cycles>
   rate/channel count, enables the speaker, sets volume, clears the buffer,
   duplicates mono through `Ao`, calls `notice_frame_end`, and polls
   `play_status` every 10 ms until Finished with a 30 s watchdog. It prints
-  expected and elapsed milliseconds. Like `sound_worker`, it writes `0` to
+  expected and elapsed milliseconds. Like `sound_worker`, it writes ASCII `0` to
   `/sys/user-gpio/SPK_PA` (active-high shutdown) before playback and never
   restores it high; this board GPIO policy stays in the probe/daemon, not the SDK.
 - `stress` repeats AI open/source/start/read/stop/drop and AO open/play a 250 ms
