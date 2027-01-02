@@ -18,14 +18,14 @@ fn test_local_time_returns_plausible_broken_down_values() {
 #[test]
 fn test_signals_first_signal_sets_flag_and_flag_is_stable() {
     signals::install();
+    signals::reset_for_test();
     let flag = signals::shutdown_flag();
     assert!(!flag.load(Ordering::Relaxed));
     // Only this test raises a signal: a second SIGINT would exit the process
     // (the handler's escape hatch), so the flag is checked exactly once here.
-    // SAFETY: `raise` delivers SIGINT to the calling thread; the installed
-    // handler only stores into a static AtomicBool and returns.
-    assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+    signals::raise_for_test(libc::SIGINT).expect("raise SIGINT");
     assert!(flag.load(Ordering::Relaxed));
     // The flag is the same static on every call.
     assert!(std::ptr::eq(flag, signals::shutdown_flag()));
+    signals::reset_for_test();
 }

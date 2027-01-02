@@ -174,6 +174,24 @@ pub mod signals {
         }
     }
 
+    /// Clear the shutdown flag between tests.
+    #[cfg(test)]
+    pub(crate) fn reset_for_test() {
+        SHUTDOWN.store(false, Ordering::Release);
+    }
+
+    /// Deliver one signal to the calling thread in tests.
+    #[cfg(test)]
+    pub(crate) fn raise_for_test(signum: libc::c_int) -> std::io::Result<()> {
+        // SAFETY: `raise` delivers `signum` to the calling thread; the installed
+        // handlers only set the atomic shutdown flag (a second signal exits).
+        if unsafe { libc::raise(signum) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
     /// Install the SIGINT/SIGTERM/SIGHUP handlers and ignore SIGPIPE.
     ///
     /// Mirrors the C `main.c` setup (no `SA_RESTART`, so `poll(2)` returns
