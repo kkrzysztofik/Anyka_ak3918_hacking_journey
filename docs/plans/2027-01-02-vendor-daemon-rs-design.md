@@ -101,14 +101,20 @@ control ownership. `CMD_SHUTDOWN` is lifecycle: reply OK, then stop.
   header/slots, and stamps a fresh non-zero epoch drawn from `/dev/urandom`
   (falling back to a PID/clock mix). Avoiding truncation keeps a client mapping
   the old inode from receiving SIGBUS during a daemon restart. Recreating over
-  the same path must produce a different epoch.
+  the same path must produce a different epoch. A live `Ring` holds an
+  exclusive `flock` for its mapping lifetime; a second creator on the same
+  path fails with `AlreadyOpen`.
 - Write order: reject shutdown/too-large, check `write_seq - read_seq >= 8`
-  (set OVERFLOW, return full), mark slot WRITING, copy, barrier, fill slot
-  fields, mark READY, increment `write_seq`. `wall_clock_us` is filled before
-  READY (stricter than C's post-write fill). A full ring lets an I-frame evict
-  the oldest READY P/Pi slot and advance `read_seq`; P/Pi overflow is dropped.
+  (set OVERFLOW, return full), claim the destination EMPTY/READY -> WRITING
+  with CAS (return full if a consumer leases it as READING), copy, barrier,
+  fill slot fields, mark READY, increment `write_seq`. `wall_clock_us` is
+  filled before READY (stricter than C's post-write fill). A full ring lets an
+  I-frame evict the oldest READY P/Pi slot and advance `read_seq` by a relative
+  increment; eviction scans the wrapping sequence distance. P/Pi overflow is
+  dropped.
 - `Ring::reset` clears sequences, flags, counters, and slot states while
-  preserving magic/version/sizes/epoch. `shutdown` sets the SHUTDOWN flag.
+  preserving magic/version/sizes/epoch. Callers must ensure consumers are
+  quiescent; C's push-start path owns that coordination. `shutdown` sets the SHUTDOWN flag.
   Clean shutdown unmaps and unlinks the file; a crash leaves cleanup to the OS.
 
 ### Object tokens
@@ -202,7 +208,12 @@ pub enum ServerExit { CleanShutdown, Crash }
   `fds[]` cap. `FrameNotifier` accepts at most one frame client per main/sub
   socket, rejects extras, and writes the 20-byte notification on the matching
   channel; audio stream notifications use the main channel. No client is a
-  successful no-op.
+  successful no-op. Notification writes are non-blocking: a full buffer,
+  partial write, or dead peer closes that frame channel immediately.
+- A control request must complete (header and payload) within a 1 s absolute
+  deadline; a stalled partial request returns `Crash`, turning C's indefinite
+  block into the crash-only recovery path. Connected frame sockets are polled
+  for HUP/ERR only, so notification data cannot make `poll` spin.
 - Ring creation failure is fatal for the server (the C daemon continues
   socket-only, but the modern client rejects a zero epoch; failing early is
   simpler and safer).

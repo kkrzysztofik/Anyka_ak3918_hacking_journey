@@ -18,6 +18,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::protocol::{
     CMD_HELLO, CMD_SHUTDOWN, CMD_VENC_GET_STREAM, CMD_VENC_RELEASE_STREAM, CMD_VPSS_DESTROY,
@@ -26,6 +27,11 @@ use crate::protocol::{
 };
 use crate::ring::{Ring, RingError, VD_SHM_VERSION};
 use crate::sys;
+
+/// Absolute deadline for receiving one complete control request (header and
+/// payload). C can block forever on a partial request; 6a deliberately turns
+/// that into the crash-only path so the supervisor can recover.
+const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Lock a mutex, tolerating poisoning (a panicking handler must not take the
 /// whole daemon down).
@@ -128,9 +134,10 @@ impl FrameNotifier {
     ///
     /// `STREAM_SUB` goes to the sub channel; every other id (including
     /// `STREAM_AUDIO`, which rides the main channel) goes to the main
-    /// channel. With no client on the target channel this is `Ok(())`. A
-    /// write failure is returned to the caller; the dead client is only
-    /// cleared when the poll loop observes its hang-up.
+    /// channel. With no client on the target channel this is `Ok(())`.
+    /// Delivery is non-blocking: a full buffer, partial write, or dead peer
+    /// closes that channel immediately and is returned as an error, so a
+    /// stalled frame client cannot block the server's poll loop.
     pub fn notify(&self, stream_id: u32, notification: &FrameNotification) -> io::Result<()> {
         let channel = if stream_id == STREAM_SUB {
             &self.sub
@@ -138,10 +145,35 @@ impl FrameNotifier {
             &self.main
         };
         let mut guard = lock(channel);
-        match guard.as_mut() {
-            None => Ok(()),
-            Some(stream) => stream.write_all(&notification.to_le_bytes()),
+        let bytes = notification.to_le_bytes();
+        let result = {
+            let Some(stream) = guard.as_mut() else {
+                return Ok(());
+            };
+            let mut outcome: io::Result<()> = Ok(());
+            loop {
+                match stream.write(&bytes) {
+                    Ok(n) if n == bytes.len() => break,
+                    Ok(_) => {
+                        outcome = Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "frame notification write was partial",
+                        ));
+                        break;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        outcome = Err(err);
+                        break;
+                    }
+                }
+            }
+            outcome
+        };
+        if result.is_err() {
+            *guard = None;
         }
+        result
     }
 
     /// Register the main-channel client if the channel is free and the
@@ -200,6 +232,37 @@ enum RequestAction {
 /// Write one response frame; a failure is always fatal for the server.
 fn write_response(stream: &mut UnixStream, status: i32, payload: &[u8]) -> io::Result<()> {
     stream.write_all(&encode_response(status, payload))
+}
+
+/// Read exactly `buf.len()` bytes before `deadline`.
+fn read_exact_deadline(
+    stream: &mut UnixStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "control request deadline exceeded",
+            ));
+        }
+        stream.set_read_timeout(Some(deadline.saturating_duration_since(now)))?;
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "control client closed mid-request",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 /// Unix listener paired with its socket path. Dropping it closes the listener
@@ -358,11 +421,13 @@ impl Server {
             fds.push(sys::PollFd::new(stream.as_raw_fd(), sys::POLLIN));
         }
         let main_frame_index = self.frames.main_fd().map(|fd| {
-            fds.push(sys::PollFd::new(fd, sys::POLLIN));
+            // Notification-only channels are watched for HUP/ERR only; a
+            // client sending bytes must not make poll spin on unconsumed data.
+            fds.push(sys::PollFd::new(fd, 0));
             fds.len() - 1
         });
         let sub_frame_index = self.frames.sub_fd().map(|fd| {
-            fds.push(sys::PollFd::new(fd, sys::POLLIN));
+            fds.push(sys::PollFd::new(fd, 0));
             fds.len() - 1
         });
         (fds, main_frame_index, sub_frame_index)
@@ -395,6 +460,7 @@ impl Server {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => return Ok(()),
             Err(err) => return Err(err),
         };
+        stream.set_nonblocking(true)?;
         let client_count = control_clients.len() + self.frames.client_count();
         if is_main {
             self.frames.store_main(stream, client_count);
@@ -414,8 +480,9 @@ impl Server {
     ) -> RequestAction {
         // Any read failure on the control channel is fatal (C `process_request`
         // returning -1 makes the main loop `_exit(1)`).
+        let deadline = Instant::now() + CONTROL_REQUEST_TIMEOUT;
         let mut header = [0u8; 8];
-        if stream.read_exact(&mut header).is_err() {
+        if read_exact_deadline(stream, &mut header, deadline).is_err() {
             return RequestAction::Crash;
         }
         let (command, length) = decode_request_header(&header);
@@ -426,7 +493,7 @@ impl Server {
         // The payload is always consumed, even for rejected commands, to keep
         // the stream in sync.
         let mut payload = vec![0u8; length as usize];
-        if length > 0 && stream.read_exact(&mut payload).is_err() {
+        if length > 0 && read_exact_deadline(stream, &mut payload, deadline).is_err() {
             return RequestAction::Crash;
         }
 

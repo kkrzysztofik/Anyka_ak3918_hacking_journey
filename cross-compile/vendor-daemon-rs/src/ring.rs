@@ -165,6 +165,9 @@ pub enum RingError {
     /// File or mapping I/O failure.
     #[error("ring I/O failure: {0}")]
     Io(#[from] std::io::Error),
+    /// Another live `Ring` in this or another process owns the same path.
+    #[error("ring path is already owned by another live Ring")]
+    AlreadyOpen,
 }
 
 /// A created shared-memory ring. One `Ring` per path per process; `Drop`
@@ -174,6 +177,7 @@ pub struct Ring {
     path: PathBuf,
     epoch: u32,
     cleanup_on_drop: bool,
+    _file: File,
 }
 
 // SAFETY: `Ring` owns its mapping exclusively (one `Ring` per path per
@@ -204,6 +208,15 @@ impl Ring {
             .truncate(false)
             .mode(0o600)
             .open(path)?;
+        // SAFETY: `file` is a valid open descriptor for the whole call, and
+        // LOCK_NB makes the exclusive ownership check non-blocking.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Err(RingError::AlreadyOpen);
+            }
+            return Err(RingError::Io(err));
+        }
         file.set_len(VD_SHM_TOTAL_SIZE as u64)?;
         // SAFETY: `file` is open read/write for the whole call and the
         // mapping length matches the file size; the fd may be closed right
@@ -246,6 +259,7 @@ impl Ring {
             path: path.to_path_buf(),
             epoch,
             cleanup_on_drop: true,
+            _file: file,
         })
     }
 
@@ -342,7 +356,25 @@ impl Ring {
             let slot_index = (write_seq_now % VD_SHM_SLOT_COUNT) as usize;
             let slot = Self::slot_ptr(self.base, slot_index);
             let state = atomic_u32(std::ptr::addr_of_mut!((*slot).state));
-            state.store(VD_SLOT_WRITING, Ordering::Release);
+            // Claim the destination without overwriting a slot a consumer
+            // currently leases. READY is still overwritable here, matching C's
+            // circular reuse; READING is not.
+            let mut current = state.load(Ordering::Acquire);
+            loop {
+                if current != VD_SLOT_EMPTY && current != VD_SLOT_READY {
+                    flags.fetch_or(VD_FLAG_OVERFLOW, Ordering::Release);
+                    return Err(RingWriteError::Full);
+                }
+                match state.compare_exchange(
+                    current,
+                    VD_SLOT_WRITING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => current = actual,
+                }
+            }
             std::ptr::copy_nonoverlapping(
                 frame.data.as_ptr(),
                 Self::data_ptr(self.base, slot_index),
@@ -384,8 +416,11 @@ impl Ring {
             let read_seq = atomic_u32(std::ptr::addr_of_mut!((*hdr).read_seq));
             let write_seq = atomic_u32(std::ptr::addr_of_mut!((*hdr).write_seq));
             let write_seq_now = write_seq.load(Ordering::Acquire);
-            let mut index = read_seq.load(Ordering::Acquire);
-            while index < write_seq_now {
+            let read_start = read_seq.load(Ordering::Acquire);
+            let span = write_seq_now.wrapping_sub(read_start);
+            let mut offset = 0u32;
+            while offset < span {
+                let index = read_start.wrapping_add(offset);
                 let slot_index = (index % VD_SHM_SLOT_COUNT) as usize;
                 let slot = Self::slot_ptr(self.base, slot_index);
                 let state = atomic_u32(std::ptr::addr_of_mut!((*slot).state));
@@ -406,13 +441,18 @@ impl Ring {
                         return Some(slot_index);
                     }
                 }
-                index = index.wrapping_add(1);
+                offset = offset.wrapping_add(1);
             }
             None
         }
     }
 
     /// Clear sequences/flags/counters/slot states; keep geometry and epoch.
+    ///
+    /// The caller must ensure consumers are quiescent (no leased `READING`
+    /// slots and no frames being published). C calls this only from the
+    /// push-start path before a new push session publishes frames; the wire
+    /// protocol has no cross-process reader lock.
     pub fn reset(&mut self) {
         // SAFETY: `self.base` is a live mapping owned by this `Ring`; the reset
         // only clears sequence, flag, counter and slot-state fields through
@@ -465,6 +505,31 @@ impl Ring {
     /// unmapping it. The next daemon generation recreates the file.
     pub fn leak(mut self) {
         self.cleanup_on_drop = false;
+    }
+
+    /// Force a slot state for tests that exercise consumer lease races.
+    #[cfg(test)]
+    fn set_slot_state_for_test(&self, index: usize, state: u32) {
+        assert!(index < VD_SHM_SLOT_COUNT as usize);
+        // SAFETY: `index` is bounds-checked and the mapping is live for
+        // `&self`; the state field is an atomic view.
+        unsafe {
+            let slot = Self::slot_ptr(self.base, index);
+            atomic_u32(std::ptr::addr_of_mut!((*slot).state)).store(state, Ordering::Release);
+        }
+    }
+
+    /// Force sequence counters for a wrap-around eviction test.
+    #[cfg(test)]
+    fn set_sequences_for_test(&self, write_seq: u32, read_seq: u32) {
+        // SAFETY: the header is inside the live mapping and both fields are
+        // atomic views.
+        unsafe {
+            let hdr = self.base as *mut RingHeader;
+            atomic_u32(std::ptr::addr_of_mut!((*hdr).write_seq))
+                .store(write_seq, Ordering::Release);
+            atomic_u32(std::ptr::addr_of_mut!((*hdr).read_seq)).store(read_seq, Ordering::Release);
+        }
     }
 
     /// Pointer to the header of slot `index`, inside the live mapping.

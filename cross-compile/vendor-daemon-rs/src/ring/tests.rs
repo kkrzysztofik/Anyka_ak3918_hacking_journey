@@ -390,3 +390,57 @@ fn test_fallback_epoch_changes_low_token_bits() {
         "the object-token epoch low 16 bits must vary across restarts"
     );
 }
+
+#[test]
+fn test_second_live_ring_on_same_path_is_rejected() {
+    let path = unique_ring_path("busy");
+    let first = Ring::create(&path).unwrap_or_else(|e| panic!("first create: {e}"));
+    assert!(matches!(Ring::create(&path), Err(RingError::AlreadyOpen)));
+    drop(first);
+    let second = Ring::create(&path).unwrap_or_else(|e| panic!("second create: {e}"));
+    drop(second);
+}
+
+#[test]
+fn test_write_refuses_to_overwrite_leased_destination_slot() {
+    let path = unique_ring_path("leased");
+    let mut ring = Ring::create(&path).unwrap_or_else(|e| panic!("create: {e}"));
+    let payload = vec![0x5Au8; 32];
+    for seq in 0..VD_SHM_SLOT_COUNT {
+        ring.write(&frame(&payload, seq, seq, VD_FRAME_TYPE_P, STREAM_MAIN))
+            .unwrap();
+    }
+    // Slot 0 is leased by the consumer; eviction skips it and frees slot 1,
+    // advancing read_seq while the next write still targets slot 0.
+    ring.set_slot_state_for_test(0, VD_SLOT_READING);
+    assert_eq!(ring.evict_oldest_pframe(), Some(1));
+    assert_eq!(ring.header().read_seq, 1);
+    assert_eq!(
+        ring.write(&frame(&payload, 8, 8, VD_FRAME_TYPE_P, STREAM_MAIN)),
+        Err(RingWriteError::Full)
+    );
+    assert_eq!(ring.header().write_seq, VD_SHM_SLOT_COUNT);
+    assert_eq!(ring.slot(0).unwrap().state, VD_SLOT_READING);
+    // Consumer release makes the destination writable again.
+    ring.set_slot_state_for_test(0, VD_SLOT_EMPTY);
+    assert_eq!(
+        ring.write(&frame(&payload, 8, 8, VD_FRAME_TYPE_P, STREAM_MAIN)),
+        Ok(0)
+    );
+}
+
+#[test]
+fn test_evict_scans_wrapping_sequence_distance() {
+    let path = unique_ring_path("evict-wrap");
+    let mut ring = Ring::create(&path).unwrap_or_else(|e| panic!("create: {e}"));
+    let payload = vec![0x33u8; 16];
+    for seq in 0..VD_SHM_SLOT_COUNT {
+        ring.write(&frame(&payload, seq, seq, VD_FRAME_TYPE_P, STREAM_MAIN))
+            .unwrap();
+    }
+    // Full ring with the sequence counters wrapped: write_seq = 0 and
+    // read_seq = u32::MAX - 7 describes the same eight unconsumed frames.
+    ring.set_sequences_for_test(0, u32::MAX - 7);
+    assert_eq!(ring.evict_oldest_pframe(), Some(0));
+    assert_eq!(ring.header().read_seq, u32::MAX - 6);
+}

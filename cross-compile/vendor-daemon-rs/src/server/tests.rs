@@ -240,7 +240,7 @@ fn test_context_shares_ring_and_notifier() {
 }
 
 #[test]
-fn test_frame_notifier_reports_dead_peer_and_recovers_after_clear() {
+fn test_frame_notifier_closes_dead_peer_and_recovers() {
     let notifier = FrameNotifier::new();
     let (server_end, mut client_end) = UnixStream::pair().unwrap_or_else(|e| panic!("pair: {e}"));
     notifier.store_main(server_end, 0);
@@ -259,7 +259,10 @@ fn test_frame_notifier_reports_dead_peer_and_recovers_after_clear() {
     assert_eq!(bytes, notification.to_le_bytes());
     drop(client_end);
     assert!(notifier.notify(STREAM_MAIN, &notification).is_err());
-    notifier.clear_main();
+    assert!(
+        notifier.main_fd().is_none(),
+        "failed write should close the frame channel"
+    );
     assert!(notifier.notify(STREAM_MAIN, &notification).is_ok());
 }
 
@@ -412,6 +415,22 @@ fn test_oversized_request_length_crashes() {
     client
         .write_all(&encode_request_header(CMD_HELLO, MAX_REQUEST_SIZE + 1))
         .unwrap_or_else(|e| panic!("write header: {e}"));
+    assert!(matches!(exit_of(&rx), ServerExit::Crash));
+}
+
+#[test]
+fn test_partial_control_request_deadline_crashes() {
+    let paths = test_paths("partial-request");
+    let server = Server::bind(config(&paths)).unwrap_or_else(|e| panic!("bind: {e}"));
+    let mut client = connect(&paths.ctrl);
+    let rx = spawn(server, TestHandler::new().0);
+    // A complete header that promises five payload bytes, then only two bytes.
+    client
+        .write_all(&encode_request_header(CMD_HELLO, 5))
+        .unwrap_or_else(|e| panic!("write header: {e}"));
+    client
+        .write_all(&[1, 2])
+        .unwrap_or_else(|e| panic!("write partial payload: {e}"));
     assert!(matches!(exit_of(&rx), ServerExit::Crash));
 }
 
