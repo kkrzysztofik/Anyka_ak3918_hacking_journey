@@ -12,7 +12,11 @@ use thiserror::Error;
 
 use crate::sys::ion::IonError;
 
+mod canvas;
+mod font;
 pub(crate) mod user_param;
+
+pub use font::Font;
 
 #[cfg(test)]
 mod tests;
