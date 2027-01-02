@@ -14,9 +14,12 @@ use crate::sys::ion::IonError;
 
 mod canvas;
 mod font;
+mod session;
 pub(crate) mod user_param;
 
+pub(crate) use canvas::Canvas;
 pub use font::Font;
+pub use session::Osd;
 
 #[cfg(test)]
 mod tests;
