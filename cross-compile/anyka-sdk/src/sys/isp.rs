@@ -43,6 +43,7 @@ pub(crate) const AK_ISP_GET_WB_TYPE: u32 = 0x8004_4954;
 pub(crate) const AK_ISP_GET_AWB_STAT_INFO: u32 = 0x8004_4959;
 pub(crate) const AK_ISP_SET_MWB: u32 = 0x4004_4963;
 pub(crate) const AK_ISP_GET_MWB: u32 = 0x8004_4964;
+pub(crate) const AK_ISP_SET_SENSOR_FPS: u32 = 0x4004_497a;
 pub(crate) const AK_ISP_GET_SENSOR_FPS: u32 = 0x8004_497b;
 pub(crate) const AK_ISP_USER_CID_SET_OSD_COLOR_TABLE_ATTR: u32 = 0x4005_490a;
 pub(crate) const AK_ISP_USER_CID_SET_MAIN_CHANNEL_OSD_CONTEXT_ATTR: u32 = 0x4005_490b;

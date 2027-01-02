@@ -107,6 +107,17 @@ fn i16_at(bytes: &[u8], offset: usize) -> i16 {
     i16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
 
+fn valid_frame_rate(high_fps: u32) -> Vec<u8> {
+    attr_to_bytes(&IspFrameRateAttr {
+        hight_light_frame_rate: high_fps,
+        hight_light_max_exp_time: 1500,
+        hight_light_to_low_light_gain: 24,
+        low_light_frame_rate: high_fps,
+        low_light_max_exp_time: 1500,
+        low_light_to_hight_light_gain: 24,
+    })
+}
+
 fn effect_buffer(uv_a: i16, uv_b: i16) -> Vec<u8> {
     let attr = IspEffectAttr {
         y_a: 200,
@@ -432,6 +443,8 @@ fn test_switch_mode_applies_subfile_skips_misc_and_reapplies_effects() {
     port.reads.insert(AK_ISP_GET_AE, ae_buffer(40, 1200, 0));
     port.reads
         .insert(AK_ISP_GET_SHARP, vec![0u8; SHARP_ATTR_SIZE]);
+    port.reads
+        .insert(AK_ISP_GET_FRAME_RATE, valid_frame_rate(10));
     switch_mode(&mut state, &mut port, &cfg, true).expect("switch to night");
     // MISC (module 21) must not be re-applied on a mode switch.
     assert!(
@@ -443,12 +456,13 @@ fn test_switch_mode_applies_subfile_skips_misc_and_reapplies_effects() {
     // The night subfile's module data reached the hardware.
     let bb = port.last_write(AK_ISP_VP_SET_BLC).expect("night BB");
     assert_eq!(bb[4], 0x11);
-    // Effect re-application is the last five writes, in vendor order: hue
+    // Effect re-application follows the module writes in vendor order: hue
     // (EFFECT), brightness (AE), saturation (EFFECT), contrast (EFFECT),
-    // sharp (SHARP). The WDR effect is deliberately not re-applied.
+    // sharp (SHARP). The mode switch then sets the sensor to the new
+    // profile's high FPS. The WDR effect is deliberately not re-applied.
     let commands: Vec<u32> = port.writes.iter().map(|(command, _)| *command).collect();
     assert_eq!(
-        &commands[commands.len() - 5..],
+        &commands[commands.len() - 6..commands.len() - 1],
         &[
             AK_ISP_SET_YUV_EFFECT,
             AK_ISP_SET_AE,
@@ -456,6 +470,11 @@ fn test_switch_mode_applies_subfile_skips_misc_and_reapplies_effects() {
             AK_ISP_SET_YUV_EFFECT,
             AK_ISP_SET_SHARP,
         ][..]
+    );
+    assert_eq!(commands.last(), Some(&AK_ISP_SET_SENSOR_FPS));
+    assert_eq!(
+        port.last_write(AK_ISP_SET_SENSOR_FPS).expect("fps write"),
+        10i32.to_le_bytes()
     );
     // The vendor zeroes the saved offsets before re-applying, so hue adds
     // its +10 delta on top of the fake's uv_b=200 base: 200+10 = 210. The
@@ -479,6 +498,9 @@ fn test_switch_mode_selects_day_or_night_subfile() {
     night_port
         .reads
         .insert(AK_ISP_GET_SHARP, vec![0u8; SHARP_ATTR_SIZE]);
+    night_port
+        .reads
+        .insert(AK_ISP_GET_FRAME_RATE, valid_frame_rate(10));
     switch_mode(&mut night_state, &mut night_port, &cfg, true).expect("night");
     let mut day_state = ControlState::new();
     let mut day_port = FakeControlPort::default();
@@ -489,6 +511,9 @@ fn test_switch_mode_selects_day_or_night_subfile() {
     day_port
         .reads
         .insert(AK_ISP_GET_SHARP, vec![0u8; SHARP_ATTR_SIZE]);
+    day_port
+        .reads
+        .insert(AK_ISP_GET_FRAME_RATE, valid_frame_rate(15));
     switch_mode(&mut day_state, &mut day_port, &cfg, false).expect("day");
     assert_eq!(
         night_port.last_write(AK_ISP_VP_SET_BLC).expect("night BB")[4],
@@ -497,6 +522,16 @@ fn test_switch_mode_selects_day_or_night_subfile() {
     assert_eq!(
         day_port.last_write(AK_ISP_VP_SET_BLC).expect("day BB")[4],
         0xAA
+    );
+    assert_eq!(
+        night_port
+            .last_write(AK_ISP_SET_SENSOR_FPS)
+            .expect("night fps"),
+        10i32.to_le_bytes()
+    );
+    assert_eq!(
+        day_port.last_write(AK_ISP_SET_SENSOR_FPS).expect("day fps"),
+        15i32.to_le_bytes()
     );
 }
 
@@ -510,6 +545,8 @@ fn test_switch_mode_replaces_sharp_and_wdr_caches() {
     port.reads
         .insert(AK_ISP_GET_YUV_EFFECT, effect_buffer(0, 0));
     port.reads.insert(AK_ISP_GET_AE, ae_buffer(0, 0, 0));
+    port.reads
+        .insert(AK_ISP_GET_FRAME_RATE, valid_frame_rate(10));
     switch_mode(&mut state, &mut port, &cfg, true).expect("switch");
     // The night subfile's module payloads replaced the caches (the attr body
     // is the normalized module payload after the 4-byte module header).

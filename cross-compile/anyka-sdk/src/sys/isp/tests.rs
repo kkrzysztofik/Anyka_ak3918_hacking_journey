@@ -82,6 +82,7 @@ fn test_isp_control_constants_match_vendor_headers() {
     assert_eq!(AK_ISP_GET_AWB_STAT_INFO, 0x8004_4959);
     assert_eq!(AK_ISP_SET_MWB, 0x4004_4963);
     assert_eq!(AK_ISP_GET_MWB, 0x8004_4964);
+    assert_eq!(AK_ISP_SET_SENSOR_FPS, 0x4004_497a);
     assert_eq!(AK_ISP_GET_SENSOR_FPS, 0x8004_497b);
 }
 

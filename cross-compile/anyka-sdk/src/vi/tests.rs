@@ -3,7 +3,9 @@ use crate::isp::{
     Isp3dNrRef, IspDiagnostic, IspEffect, IspError, IspFlipMirror, IspPort, fixture_cfg,
 };
 use crate::sys::ion::IonError;
-use crate::sys::isp::{AK_ISP_VP_GET_BLC, AK_ISP_VP_SET_BLC};
+use crate::sys::isp::{
+    AK_ISP_GET_FRAME_RATE, AK_ISP_VP_GET_BLC, AK_ISP_VP_SET_BLC, IspFrameRateAttr, attr_to_bytes,
+};
 use crate::sys::v4l2::V4l2Buffer;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -584,9 +586,21 @@ struct FakeIsp {
 
 impl FakeIsp {
     fn new() -> (Self, Arc<Mutex<FakeIspState>>) {
+        let mut reads = HashMap::new();
+        reads.insert(
+            AK_ISP_GET_FRAME_RATE,
+            attr_to_bytes(&IspFrameRateAttr {
+                hight_light_frame_rate: 15,
+                hight_light_max_exp_time: 1500,
+                hight_light_to_low_light_gain: 24,
+                low_light_frame_rate: 15,
+                low_light_max_exp_time: 1500,
+                low_light_to_hight_light_gain: 24,
+            }),
+        );
         let state = Arc::new(Mutex::new(FakeIspState {
             writes: Vec::new(),
-            reads: HashMap::new(),
+            reads,
             sensor: Vec::new(),
             refs: Vec::new(),
             flip_mirror: Vec::new(),

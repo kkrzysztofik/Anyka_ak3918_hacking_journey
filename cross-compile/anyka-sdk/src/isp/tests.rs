@@ -1,6 +1,9 @@
 use super::*;
 use crate::isp::modules::GOLDEN_MODULE_SPECS;
-use crate::sys::isp::{AK_ISP_GET_AE, AK_ISP_GET_SENSOR_FPS, AK_ISP_SET_AE};
+use crate::sys::isp::{
+    AK_ISP_GET_AE, AK_ISP_GET_FRAME_RATE, AK_ISP_GET_SENSOR_FPS, AK_ISP_SET_AE,
+    AK_ISP_SET_SENSOR_FPS, IspFrameRateAttr, attr_to_bytes,
+};
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -30,6 +33,11 @@ struct FakeIsp {
 impl FakeIsp {
     fn new() -> (Self, Arc<Mutex<FakeState>>) {
         let state = Arc::new(Mutex::new(FakeState::default()));
+        state
+            .lock()
+            .expect("fake state")
+            .reads
+            .insert(AK_ISP_GET_FRAME_RATE, attr_to_bytes(&valid_frame_rate()));
         (
             Self {
                 state: Arc::clone(&state),
@@ -141,8 +149,88 @@ fn test_isp_start_writes_modules_in_order_and_loads_sensor() {
             });
         }
     }
+    expected.push(ModuleCall {
+        command: AK_ISP_SET_SENSOR_FPS,
+        payload: valid_frame_rate()
+            .hight_light_frame_rate
+            .to_le_bytes()
+            .to_vec(),
+    });
     assert_eq!(state.writes, expected);
     assert_eq!(state.sensor, vec![cfg.sensor_regs().to_vec()]);
+}
+
+fn valid_frame_rate() -> IspFrameRateAttr {
+    IspFrameRateAttr {
+        hight_light_frame_rate: 15,
+        hight_light_max_exp_time: 1500,
+        hight_light_to_low_light_gain: 24,
+        low_light_frame_rate: 15,
+        low_light_max_exp_time: 1500,
+        low_light_to_hight_light_gain: 24,
+    }
+}
+
+#[test]
+fn test_isp_start_sets_sensor_fps_from_high_rate() {
+    let cfg = fixture_cfg(4);
+    let (fake, state) = FakeIsp::new();
+    let mut fps = valid_frame_rate();
+    fps.hight_light_frame_rate = 30;
+    fps.low_light_frame_rate = 10;
+    state
+        .lock()
+        .expect("fake state")
+        .reads
+        .insert(AK_ISP_GET_FRAME_RATE, attr_to_bytes(&fps));
+    let (_session, diagnostics) = start(&cfg, Box::new(fake)).expect("start ISP");
+    assert!(diagnostics.is_empty());
+    let state = state.lock().expect("fake state");
+    assert_eq!(
+        state.writes.last().expect("fps write"),
+        &ModuleCall {
+            command: AK_ISP_SET_SENSOR_FPS,
+            payload: 30i32.to_le_bytes().to_vec(),
+        }
+    );
+}
+
+#[test]
+fn test_isp_start_rejects_invalid_sensor_fps_config() {
+    let cfg = fixture_cfg(4);
+    let (fake, state) = FakeIsp::new();
+    let mut fps = valid_frame_rate();
+    fps.hight_light_frame_rate = 3;
+    state
+        .lock()
+        .expect("fake state")
+        .reads
+        .insert(AK_ISP_GET_FRAME_RATE, attr_to_bytes(&fps));
+    let result = start(&cfg, Box::new(fake));
+    assert!(matches!(result, Err(IspError::ControlRejected(_))));
+    assert!(
+        !state
+            .lock()
+            .expect("fake state")
+            .writes
+            .iter()
+            .any(|call| call.command == AK_ISP_SET_SENSOR_FPS)
+    );
+}
+
+#[test]
+fn test_isp_start_reports_sensor_fps_write_failure() {
+    let cfg = fixture_cfg(4);
+    let (fake, state) = FakeIsp::new();
+    state.lock().expect("fake state").fail_command = Some((AK_ISP_SET_SENSOR_FPS, libc::EINVAL));
+    let result = start(&cfg, Box::new(fake));
+    assert!(matches!(
+        result,
+        Err(IspError::Ioctl {
+            operation: "AK_ISP_SET_SENSOR_FPS",
+            ..
+        })
+    ));
 }
 
 #[test]

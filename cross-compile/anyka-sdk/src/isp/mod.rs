@@ -414,6 +414,9 @@ pub(crate) fn start(
     // The vendor memsets its anti-flicker cache at the end of module init, so
     // a fresh startup always recomputes the power-line exposure step.
     control::clear_anti_flicker(&mut control);
+    // Match vendor isp_fps_main/init_fps_info at VI startup: the sensor starts
+    // at the profile's high frame rate rather than the previous sensor state.
+    control::init_fps(&mut *port)?;
     Ok((
         IspSession {
             port,

@@ -20,10 +20,10 @@ use crate::isp::{DAY_SUBFILE_ID, IspError, IspPort, NIGHT_SUBFILE_ID, SensorCfg,
 use crate::sys::isp::{
     AK_ISP_GET_AE, AK_ISP_GET_AE_RUN_INFO, AK_ISP_GET_AWB_STAT_INFO, AK_ISP_GET_FRAME_RATE,
     AK_ISP_GET_MWB, AK_ISP_GET_SENSOR_FPS, AK_ISP_GET_SHARP, AK_ISP_GET_WDR, AK_ISP_GET_YUV_EFFECT,
-    AK_ISP_SET_AE, AK_ISP_SET_MWB, AK_ISP_SET_SHARP, AK_ISP_SET_WB_TYPE, AK_ISP_SET_WDR,
-    AK_ISP_SET_YUV_EFFECT, AK_ISP_VP_GET_BLC, AK_ISP_VP_SET_BLC, IspAeAttr, IspAeRunInfo,
-    IspBlcAttr, IspEffectAttr, IspFrameRateAttr, IspMwbAttr, IspWbType, attr_from_bytes,
-    attr_to_bytes,
+    AK_ISP_SET_AE, AK_ISP_SET_MWB, AK_ISP_SET_SENSOR_FPS, AK_ISP_SET_SHARP, AK_ISP_SET_WB_TYPE,
+    AK_ISP_SET_WDR, AK_ISP_SET_YUV_EFFECT, AK_ISP_VP_GET_BLC, AK_ISP_VP_SET_BLC, IspAeAttr,
+    IspAeRunInfo, IspBlcAttr, IspEffectAttr, IspFrameRateAttr, IspMwbAttr, IspWbType,
+    attr_from_bytes, attr_to_bytes,
 };
 
 /// User-selectable image effects, mirroring the vendor `vpss_effect_type`
@@ -439,8 +439,10 @@ pub(crate) fn clear_anti_flicker(state: &mut ControlState) {
 ///
 /// Deviations: the vendor discards per-module write errors here and calls
 /// `init_fps_info`/`set_exptimemax_by_curfps`/`load_def_awb_step` after the
-/// effects; the SDK has no FPS thread, so those vendor calls are skipped and
-/// module write errors are reported instead of swallowed.
+/// effects; the SDK sets the sensor FPS to the new profile's high rate but
+/// has no FPS-switch thread, so `set_exptimemax_by_curfps` and
+/// `load_def_awb_step` are still skipped and module write errors are reported
+/// instead of swallowed.
 pub(crate) fn switch_mode(
     state: &mut ControlState,
     port: &mut dyn IspPort,
@@ -492,6 +494,7 @@ pub(crate) fn switch_mode(
     set_saturation(port, &mut state.effects, effects.saturation)?;
     set_contrast(port, &mut state.effects, effects.contrast)?;
     set_sharp(state, port, effects.sharp)?;
+    init_fps(port)?;
     Ok(())
 }
 
@@ -662,6 +665,37 @@ pub(crate) fn awb_stat(port: &mut dyn IspPort) -> Result<[i32; 10], IspError> {
         *slot = le_u32_at(&buffer, AWB_TOTAL_CNT_OFFSET + index * 4) as i32;
     }
     Ok(counts)
+}
+
+/// Validate the profile's two-level FPS attribute and apply its high rate to
+/// the sensor, mirroring `init_fps_info` in the vendor libplat.
+///
+/// The SDK does not run the vendor FPS-switch thread, so the sensor stays at
+/// the high rate; luminance-factor selection still reads the live sensor FPS.
+pub(crate) fn init_fps(port: &mut dyn IspPort) -> Result<(), IspError> {
+    let fps = read_attr::<IspFrameRateAttr>(port, AK_ISP_GET_FRAME_RATE, "AK_ISP_GET_FRAME_RATE")?;
+    if fps.hight_light_frame_rate & 0xffff_ff00 != 0 {
+        return Err(IspError::ControlRejected(
+            "three-level FPS configuration is not supported",
+        ));
+    }
+    let fps_valid = |value: u32| (5..=30).contains(&value);
+    let exp_valid = |value: u32| (100..=65535).contains(&value);
+    let gain_valid = |value: u32| (1..=100).contains(&value);
+    if !fps_valid(fps.hight_light_frame_rate)
+        || !fps_valid(fps.low_light_frame_rate)
+        || !exp_valid(fps.hight_light_max_exp_time)
+        || !exp_valid(fps.low_light_max_exp_time)
+        || !gain_valid(fps.hight_light_to_low_light_gain)
+        || !gain_valid(fps.low_light_to_hight_light_gain)
+    {
+        return Err(IspError::ControlRejected("invalid FPS configuration"));
+    }
+    port.isp_ioctl_write(
+        AK_ISP_SET_SENSOR_FPS,
+        &(fps.hight_light_frame_rate as i32).to_le_bytes(),
+    )
+    .map_err(|source| ioctl_err("AK_ISP_SET_SENSOR_FPS", source))
 }
 
 /// Day/night luminance factor with the daemon's full semantics: the vendor's
