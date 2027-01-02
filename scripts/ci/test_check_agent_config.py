@@ -4,7 +4,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from check_agent_config import check_pi_settings, find_stub_symlinks, load_skills
+from check_agent_config import (
+    check_agents_alias,
+    check_pi_settings,
+    find_stub_symlinks,
+    load_skills,
+)
 
 
 class TestLoadSkills(unittest.TestCase):
@@ -158,6 +163,45 @@ class TestCheckPiSettings(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = self._repo(tmp, '{"skills": "../.claude/skills"}')
             self.assertIn("must be a list", " ".join(check_pi_settings(root)))
+
+
+class TestCheckAgentsAlias(unittest.TestCase):
+    def _repo(self, tmp):
+        root = Path(tmp)
+        (root / ".claude" / "skills").mkdir(parents=True)
+        (root / ".agents").mkdir()
+        return root
+
+    def test_valid_symlink_returns_no_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._repo(tmp)
+            (root / ".agents" / "skills").symlink_to("../.claude/skills")
+            self.assertEqual(check_agents_alias(root), [])
+
+    def test_missing_link_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._repo(tmp)
+            self.assertIn("missing", " ".join(check_agents_alias(root)))
+
+    def test_plain_directory_reports_not_a_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._repo(tmp)
+            (root / ".agents" / "skills").mkdir()
+            self.assertIn("not a symlink", " ".join(check_agents_alias(root)))
+
+    def test_wrong_target_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._repo(tmp)
+            other = root / "other"
+            other.mkdir()
+            (root / ".agents" / "skills").symlink_to("../other")
+            self.assertIn("resolves to", " ".join(check_agents_alias(root)))
+
+    def test_broken_symlink_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._repo(tmp)
+            (root / ".agents" / "skills").symlink_to("../does-not-exist")
+            self.assertIn("cannot be resolved", " ".join(check_agents_alias(root)))
 
 
 if __name__ == "__main__":

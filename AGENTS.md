@@ -206,11 +206,15 @@ This repo also contains GitHub Copilot configuration under `.github/` (instructi
 | Claude Code | native |
 | opencode | native — scans project `.claude/skills/`, walking up to the git worktree root |
 | pi | `.pi/settings.json` → `{"skills": ["../.claude/skills"]}` |
+| DSH | `.agents/skills` → symlink to `../.claude/skills` |
 
 Add or edit a skill there once; do not create per-host copies. `.opencode/skills/`
 was deleted because it held symlinks committed as text that resolved to nothing.
-`scripts/ci/check_agent_config.py` asserts the skill count and catches that
-failure mode again — run it after touching any agent configuration.
+`.agents/skills` is a real symlink to the canonical tree (DSH and other
+cross-runtime hosts scan `.agents/skills/`); do not replace it with a copied or
+stub file. `scripts/ci/check_agent_config.py` asserts the skill count, the pi
+settings and the `.agents` alias, and catches symlink-as-text stubs — run it
+after touching any agent configuration.
 
 **pi requires project trust.** It loads no project-local resources until the
 project is trusted in `~/.pi/agent/trust.json`. `--approve` grants it for a
@@ -266,6 +270,7 @@ Reusable checklists/prompts (manual reference):
 | `superpowers:using-git-worktrees`            | Starting isolated feature work                      |
 | `superpowers:dispatching-parallel-agents`    | 2+ independent tasks are available                  |
 | `superpowers:subagent-driven-development`    | Executing a plan with independent subtasks          |
+| `anyka-development-process`                   | Non-trivial changes needing the full plan → local subagent → Claude review → PR → hardware loop |
 
 **Conflict rule.** Process is never skipped — tests, lint, docs, and review stay mandatory. Ponytail only cuts bloat *within* a step (code, plan, spec); it is not a license to skip a step.
 

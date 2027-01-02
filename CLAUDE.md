@@ -29,7 +29,8 @@ Use the appropriate project skill or subagent before doing complex work.
 
 Project skills live in `.claude/skills/` and are the single source of truth for
 every agent host — Claude Code and opencode read that directory natively, pi is
-pointed at it by `.pi/settings.json`. Add a skill once and all three see it.
+pointed at it by `.pi/settings.json`, and DSH reads `.agents/skills` (a symlink
+to the same tree). Add a skill once and all four see it.
 
 - Rust implementation: `sc:implement`
 - ONVIF service work: `onvif-service-impl`
@@ -42,6 +43,7 @@ pointed at it by `.pi/settings.json`. Add a skill once and all three see it.
 - Deploying to a camera: `anyka-firmware-upgrade`
 - On-device debugging and coredumps: `anyka-remote-debugging`
 - Protocol conformance and performance runs: `anyka-validation`
+- End-to-end development process (design → worktree → local subagent → Claude review → PR → camera): `anyka-development-process`
 - Follow the Skill & Complexity Policy in `AGENTS.md`: superpowers process skills auto-trigger on task type; ponytail (full) is the default for code and plans.
 
 ### Subagents

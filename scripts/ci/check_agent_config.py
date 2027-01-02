@@ -3,15 +3,19 @@
 
 `.claude/skills/` is the single source of truth for every agent host used on
 this repo: Claude Code and opencode read it natively, pi is pointed at it by
-`.pi/settings.json`.
+`.pi/settings.json`, and DSH/other cross-runtime hosts read `.agents/skills`,
+a symlink to the canonical tree.
 
-Two failure modes this catches, both silent in every host:
+Three failure modes this catches, all silent in every host:
 
 1. Skill discovery dropping to zero. A host that finds no skills prints no
    error, it just stops offering them. Assert a count, never an error string.
 2. Symlinks committed as regular files. Git stores a symlink as mode 120000; a
    checkout without symlink support writes mode 100644 with the target as the
    file's content. That is what killed `.opencode/skills/` for two months.
+3. A missing or wrong `.agents/skills` alias. DSH and other cross-runtime hosts
+   scan that path, so a missing link, copied directory or wrong target hides
+   every project skill from them without an error.
 """
 
 import json
@@ -136,6 +140,32 @@ def check_pi_settings(repo_root):
     return [f"{settings} path does not resolve: it lists {listed}"]
 
 
+def check_agents_alias(repo_root):
+    """Verify .agents/skills is a symlink to the canonical .claude/skills tree.
+
+    DSH and other cross-runtime hosts discover project skills under
+    .agents/skills. A missing link, a copied directory, or a wrong target makes
+    every project skill invisible there, silently.
+    """
+    link = repo_root / ".agents" / "skills"
+    expected = repo_root / ".claude" / "skills"
+
+    if not link.is_symlink():
+        if link.exists():
+            return [f"{link} is not a symlink; it must point at {expected}"]
+        return [f"{link} is missing; DSH will not see project skills"]
+
+    try:
+        resolved = link.resolve(strict=True)
+    except OSError as exc:
+        return [f"{link} cannot be resolved: {exc}"]
+
+    expected_resolved = expected.resolve()
+    if resolved != expected_resolved:
+        return [f"{link} resolves to {resolved}, expected {expected_resolved}"]
+    return []
+
+
 def main():
     errors = []
 
@@ -150,7 +180,7 @@ def main():
             f"expected >= {MIN_SKILLS} skills in {SKILLS_DIR}, found {len(skills)}"
         )
 
-    for name in (".claude", ".opencode", ".pi"):
+    for name in (".claude", ".opencode", ".pi", ".agents"):
         directory = REPO_ROOT / name
         if not directory.is_dir():
             continue
@@ -158,13 +188,14 @@ def main():
             errors.append(f"{stub} looks like a symlink committed as text")
 
     errors.extend(check_pi_settings(REPO_ROOT))
+    errors.extend(check_agents_alias(REPO_ROOT))
 
     for error in errors:
         print(f"FAIL: {error}")
     if errors:
         return 1
 
-    print(f"OK: {len(skills)} skills, no stub symlinks, pi wired up")
+    print(f"OK: {len(skills)} skills, no stub symlinks, pi wired up, DSH linked")
     return 0
 
 

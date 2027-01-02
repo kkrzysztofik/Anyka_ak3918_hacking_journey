@@ -2,7 +2,7 @@ name: Agent Config
 
 # main-ci.yml filters on cross-compile/**, validation/**, scripts/**,
 # SD_card_contents/** and .github/workflows/** — none of which cover
-# .claude/**, .opencode/** or .pi/**. A skills-only change triggers no
+# .claude/**, .agents/**, .opencode/** or .pi/**. A skills-only change triggers no
 # workflow there, so this one carries its own filters.
 #
 # No step consumes github.event data, so there is no injection surface.
@@ -12,6 +12,7 @@ on:
     branches: [main]
     paths:
       - ".claude/**"
+      - ".agents/**"
       - ".opencode/**"
       - ".pi/**"
       - "scripts/ci/check_agent_config.py"
@@ -22,6 +23,7 @@ on:
     types: [opened, synchronize, reopened]
     paths:
       - ".claude/**"
+      - ".agents/**"
       - ".opencode/**"
       - ".pi/**"
       - "scripts/ci/check_agent_config.py"
