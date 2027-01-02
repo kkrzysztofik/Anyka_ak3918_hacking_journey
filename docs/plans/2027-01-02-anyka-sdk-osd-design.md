@@ -113,10 +113,8 @@ impl Font {
 
 pub struct Osd { /* private */ }
 impl Osd {
-    pub fn open(pool: IonPool, font: Font, main: Resolution, sub: Resolution,
-        vi: &Vi)
-        -> Result<Self, OsdError>;
-    pub fn channel_dims(&self, channel: OsdChannel) -> Result<Resolution, OsdError>;
+    pub fn open(pool: IonPool, font: Font, vi: &Vi) -> Result<Self, OsdError>;
+    pub fn channel_dims(&self, channel: OsdChannel) -> Resolution;
     pub fn set_style(&mut self, style: OsdStyle) -> Result<(), OsdError>;
     pub fn set_rect(&mut self, channel: OsdChannel, x: i32, y: i32,
         width: u32, height: u32) -> Result<(), OsdError>;
@@ -129,10 +127,11 @@ impl Osd {
 }
 ```
 
-`OsdError` uses `thiserror` and covers I/O, ISP, ION, invalid font, unsupported
-glyph, invalid style, invalid rectangle, missing canvas, out-of-bounds drawing,
-and invalid glyph count. `OsdStyle::default()` is foreground `1`, background
-`2`, edge `2`, alpha `80`, matching the current ONVIF defaults.
+`OsdError` uses `thiserror` and covers I/O, ISP, VI, ION, invalid font,
+unsupported glyph, invalid style, invalid rectangle, missing canvas,
+out-of-bounds drawing, invalid glyph count, and a second OSD session.
+`OsdStyle::default()` is foreground `1`, background `2`, edge `2`, alpha `80`,
+matching the current ONVIF defaults.
 
 ```rust
 pub(crate) struct IspUserParam { pub id: u32, pub data: [u8; 128] }
@@ -143,41 +142,52 @@ impl IspDevice {
 
 ## Behaviour
 
-- `Osd::open` stores the video resolutions, clones the VI session's shared
-  `/dev/isp_char` handle, sends the default colour table, and initialises
-  style. It does not allocate canvases. OSD and VI therefore use the same open
-  file description, as the vendor path does.
+- `Osd::open` reads the VI session's normalized main/sub resolutions through
+  `Vi::channel_geometry`, claims the process-wide OSD owner, clones the VI
+  session's shared `/dev/isp_char` handle, sends the default colour table, and
+  initialises style. A second OSD session is rejected with
+  `OsdError::AlreadyOpen` until the first drops. It does not allocate canvases.
+  OSD and VI therefore use the same open file description, as the vendor path
+  does.
 - `channel_dims` returns `(min(video_width, 1024), video_height)` for main and
   `(min(video_width, 640), video_height)` for sub. These are the maximum canvas
   dimensions and match `ak_osd_get_max_rect`.
 - `set_rect` validates `x >= 0`, `y >= 0`, positive even width/height at least
   the channel glyph height, canvas dimensions no larger than `channel_dims`, and
   `x + width <= video_width`, `y + height <= video_height`.
-  If the dimensions changed, allocate the new bitmap (`width*height/2`) and DMA
-  ping-pong buffer (`width*height`) from the pool, then send the channel's MEM
-  attr; on success replace the old buffers, otherwise keep the old state.
-  The new bitmap is zeroed before it is published, matching the vendor
-  `request_osd_mem`.
+  If the dimensions changed, any existing channel context is disabled before
+  the new bitmap (`width*height/2`) and DMA ping-pong buffer (`width*height`)
+  are registered via the channel MEM attr; on success the new buffers replace
+  the old state. The new bitmap is zeroed before publication, matching the
+  vendor `request_osd_mem`. A failed allocation or disable leaves the old
+  canvas active; a failed MEM after disabling leaves the old canvas allocated
+  but disabled until the next draw or enable.
   If dimensions are unchanged, only update x/y (no allocation or MEM ioctl).
 - `draw_str` requires a configured canvas, 1..=128 ASCII glyphs (`< 0x80`),
   `x >= 0`, `x < canvas_width`, and `y + glyph_height <= canvas_height`. It
-  draws foreground/background pixels for each glyph (clipping/stopping before a
-  glyph that would cross the right edge, matching vendor behaviour), then draws
-  the one-pixel edge around front pixels, then sends the channel context attr
-  with `enable=1` and the current alpha. Non-ASCII or empty glyph lists are
-  rejected before touching the canvas.
+  draws foreground/background pixels for each glyph using the packed MSB-first
+  font bits (continuous rows, no byte padding), stopping before a glyph that
+  would cross the right edge. If no glyph fits, it returns `OsdError::OutOfBounds`
+  without touching the canvas. It then resets the one-pixel halo around the
+  drawn cells to the background, computes edge destinations from the unchanged
+  foreground pixels (so `edge == foreground` cannot cascade), paints the edge,
+  and sends the channel context attr with `enable=1` and the current alpha.
+  Non-ASCII or empty glyph lists are rejected before touching the canvas.
+  Drawing re-enables a disabled channel; removed trailing cells require
+  `clear` or space padding.
 - `clear` requires a configured canvas and an origin inside it; zeroes the
   requested rectangle (clamped to the canvas, nibble-aligned when x/width are
-  odd), then sends the context attr.
+  odd), then sends the context attr. It re-enables a disabled channel.
 - `set_enabled(false)` sends a zeroed channel context attr (`enable=0`);
-  `set_enabled(true)` requires a canvas and re-sends its context attr.
+  `set_enabled(true)` requires a canvas and re-sends its context attr. Callers
+  that need a channel to stay off must disable it again after any draw/clear.
 - `set_style` validates palette indices 0..=15 and alpha 1..=100 and stores the
   style. Like the vendor API, existing canvas pixels keep their old indices;
   the next draw or enable uses the new style/alpha.
 - `Drop` best-effort disables both channels and releases the ION buffers. The
   capture stream must still be active: the ISP applies OSD context updates
   from the frame interrupt, so disabling after capture stops can block in the
-  driver.
+  driver. The process-wide OSD owner is released last.
 
 ## Testing
 
@@ -187,9 +197,12 @@ Host tests cover:
 - Font loading from a synthetic ASCII table, truncated/wrong-size rejection,
   glyph lookup, and main/sub glyph heights and advance.
 - Canvas drawing/nibble order, foreground/background/edge pixels, odd origins,
-  right-edge clipping, out-of-bounds y rejection, glyph count/ASCII rejection,
-  and clear rectangle clamping.
-- Style bounds and default; `channel_dims` caps; pure rectangle validation.
+  right-edge clipping, no-fit rejection, 2x main-channel scaling, packed 24px
+  font rows, stale-outline clearing, `edge == foreground` non-cascade,
+  out-of-bounds y rejection, glyph count/ASCII rejection, and clear rectangle
+  clamping.
+- Style bounds and default; `channel_dims` caps; pure rectangle validation;
+  exclusive OSD ownership.
 - `Send` assertions for `Osd`/`Font` where applicable.
 
 `osd_probe` is the hardware test: it prints ION usage, writes raw I420 frames
@@ -212,7 +225,8 @@ free equals the pre-open baseline after dropping the OSD and VI. Restore
 - **ISP handle ownership.** OSD uses the VI session's shared `/dev/isp_char`
   handle; the initial separate open was replaced because repeated-session
   behaviour was unreliable and the vendor path uses the VI handle's ISP
-  session. The probe keeps capture active until the OSD session is dropped.
+  session. A process-wide owner rejects a second `Osd` until the first drops,
+  and the probe keeps capture active until the OSD session is dropped.
 - **Wrong user-param data layout.** The vendor wrapper rewrites the start of
   `AK_ISP_USER_PARAM`; the serializers pin the layout in host tests and the
   probe is the oracle.
@@ -226,32 +240,48 @@ free equals the pre-open baseline after dropping the OSD and VI. Restore
 ## Implementation outcome
 
 Implemented on `feat/anyka-sdk-osd` by Strata qwen4 (`b5b0c803`, `1e0ae98b`,
-`2b950539`, `4383a538`) with parent review fixes in `6cbcb064`. Final host
-gates: 212 `anyka-sdk` tests, `fmt --check`, `clippy --all-targets -D warnings`,
-rustdoc `-D warnings`, and the ARM release library plus `osd_probe` all clean.
+`2b950539`, `4383a538`), with parent review fixes in `6cbcb064` and
+`13d4bf36`. Final host gates: 217 `anyka-sdk` tests, `fmt --check`,
+`clippy --all-targets -D warnings`, rustdoc `-D warnings`, and the ARM release
+library plus `osd_probe` all clean.
 
 Deviations from the plan/design:
 
-- `Osd::open` takes `&Vi` and clones the VI session's shared `/dev/isp_char`
-  handle instead of opening a second file description. The original separate
-  open was replaced after repeated-session hardware behaviour was unreliable;
-  sharing the handle matches the vendor OSD path.
+- `Osd::open` takes `pool`, `font`, and `&Vi`; it reads the VI session's
+  normalized main/sub geometry with `Vi::channel_geometry`, claims a
+  process-wide OSD owner, and clones the VI session's shared `/dev/isp_char`
+  handle. A second OSD session fails with `OsdError::AlreadyOpen`. The initial
+  separate ISP open and caller-supplied resolutions were removed after review.
+- `channel_dims` is infallible and returns `Resolution` directly.
+- `set_rect` zeroes the new bitmap before publication. When resizing an existing
+  canvas it disables the old channel context before registering the new MEM
+  attribute and swapping buffers; a failed MEM leaves the old canvas allocated
+  but disabled until the next draw or enable.
 - The context attribute's `x`/`y` carry the `set_rect` position (vendor
   `draw_osd` `start_xpos`/`start_ypos`); `draw_str` `x`/`y` are canvas-internal
   offsets.
-- `set_rect` zeroes the new bitmap before publishing it, matching vendor
-  `request_osd_mem`.
+- `draw_str` indexes packed font rows by absolute source bit
+  (`src_y * source_width + src_x`), supporting sizes such as 24 whose rows are
+  not byte-aligned. It clears the one-pixel halo before edge painting and
+  computes edge destinations from unchanged foreground rows, so redrawing at
+  the same origin removes stale outline pixels and `edge == foreground` does
+  not cascade. A string with no glyph fitting before the right edge returns
+  `OutOfBounds` without touching the canvas.
 - The OSD session must be dropped while capture is still active: a disable
   ioctl after stopping capture can block waiting for a frame interrupt. The
   probe drops OSD before VI.
 - `frames` is the number of frames captured per OSD state after discarding two;
-  the last captured frame is written so ISP compositing has settled. Default
-  is 25.
-- The probe's per-frame timeout is 15 s. Low-light auto-exposure on the bench
-  camera ran at roughly 1.3–1.4 fps, and the earlier 5 s timeout produced
-  false failures.
+  the last captured frame is written so ISP compositing has settled. Default is
+  25. The probe timeout is 15 s because low-light auto-exposure on the bench
+  camera ran at roughly 1.3-1.4 fps; the earlier 5 s timeout produced false
+  failures.
+- The `reenable` state now captures after only `set_enabled(true)`, with no
+  redraw, so it verifies the enable path itself.
 - The initial `Osd::dma_phys` debug accessor was removed; the DMA allocation
   remains held by the session as `_dma`.
+- `draw_str`/`clear` re-enable a disabled channel and `OsdStyle.alpha` is
+  documented as more transparent at larger values (vendor
+  `CRYSTAL_CLEAR_ALPHA = 15`).
 - Strata's task commits also carry gate-only fixes: `is_multiple_of` parity
   checks, a collapsible let-chain, `#[allow(clippy::too_many_arguments)]` on
   the vendor-ABI `osd_context` serializer, validated `as` casts where the
@@ -259,27 +289,34 @@ Deviations from the plan/design:
   128-byte payload array. `Font` is not `Clone`; the probe reads glyph metrics
   before moving it into `Osd::open`.
 
+Review findings (Claude Code, CodeRabbit, and Copilot) were addressed as above;
+no Critical issue was reported. Host `clear` testing is still the only public
+method without direct hardware coverage; the probe does not call it.
+
 Hardware validation (2027-01-02, `192.168.2.198`):
 
-- Uploaded the final ARM binary as `/tmp/osd_final` (416,764 bytes, md5
-  `21f3a1d3895d7e3290f8afa94d7ffa6d`) and ran
-  `/tmp/osd_final /data/sensor /tmp/osd_final 25` with `vendor-daemon` disabled:
-  exit 0. Raw I420 frames were captured for `on`, `update`, `off`, and
-  `reenable` on main (1280x720) and sub (640x360).
+- Uploaded the final ARM binary as `/tmp/osd_review` (420,860 bytes, md5
+  `9311d192ad1be3ec29a7189d9c42617f`) and ran
+  `/tmp/osd_review /data/sensor /tmp/osd_review 25` with `vendor-daemon`
+  disabled: exit 0. Raw I420 frames were captured for `on`, `update`, `off`,
+  and `reenable` on main (1280x720) and sub (640x360).
 - Converted the frames with ffmpeg and inspected them: `on` shows `OSD PROBE`
   at top-left and `2027-01-02 00:00:00` at lower right on both channels;
-  `update` shows `00:00:01`; `off` has no overlay; `reenable` restores the
-  label and timestamp.
+  `update` shows `00:00:01`; `off` has no overlay; `reenable` restores label and
+  timestamp from the existing canvas with no redraw.
 - ION free went from 25,165,824 bytes before the session to 10,803,712 after
   `set_rect` and back to 25,165,824 after the OSD and VI were dropped.
 - A consecutive second session (`frames = 10`) also exited 0 with all four
-  states and returned ION to 25,165,824.
+  states and returned ION to baseline, confirming the exclusive owner releases
+  on drop.
 - `vendor-daemon` was re-enabled through the supervisor; all three sockets
   returned and `/api/diagnostics` reported `status: healthy`,
-  `degraded_services: []`, and a healthy stream.
+  `degraded_services: []`, and a healthy stream (8 ms frame age).
 - Evidence logs and frames are under
-  `.superpowers/sdd/2027-01-02-anyka-sdk-osd/` (untracked).
+  `.superpowers/sdd/2027-01-02-anyka-sdk-osd/` (untracked), including
+  `pr-fix-hardware.md`, `pr-fix-probe.log`, `pr-fix-consecutive.log`, and
+  `osd_review-*` frames/hashes.
 
-The implementation plan `docs/plans/2027-01-02-anyka-sdk-osd.md` is still present
-and awaits retirement; deleting it requires explicit written permission under
-repository rule 1.
+The implementation plan `docs/plans/2027-01-02-anyka-sdk-osd.md` is still
+present and awaits retirement; deleting it requires explicit written permission
+under repository rule 1.
