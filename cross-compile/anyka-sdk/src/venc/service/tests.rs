@@ -65,6 +65,7 @@ enum FakeEvent {
 #[derive(Default)]
 struct FakeBackendState {
     input_sizes: Vec<usize>,
+    live_sessions: Vec<bool>,
     encodes: Vec<(usize, u32, usize)>,
     request_intra: Vec<usize>,
     reconfigure: Vec<(usize, RcConfig)>,
@@ -86,6 +87,9 @@ struct FakeBackend {
     state: Arc<Mutex<FakeBackendState>>,
     gate: Option<EncodeGate>,
     reconfigure_gate: Option<EncodeGate>,
+    create_gate: Option<EncodeGate>,
+    block_create_at: Option<usize>,
+    create_calls: usize,
 }
 
 impl FakeBackend {
@@ -94,23 +98,45 @@ impl FakeBackend {
             state,
             gate: None,
             reconfigure_gate: None,
+            create_gate: None,
+            block_create_at: None,
+            create_calls: 0,
         }
     }
 }
 
 impl EncodeBackend for FakeBackend {
-    fn create_session(&mut self, spec: &EncoderSpec) -> Result<usize, VencError> {
+    fn create_session(&mut self, slot: usize, spec: &EncoderSpec) -> Result<usize, VencError> {
+        self.create_calls += 1;
+        let call = self.create_calls;
         let row = if spec.video.input_row_length != 0 {
             spec.video.input_row_length
         } else {
             spec.video.width
         };
         let input_bytes = crate::h264::registers::input_bytes(row, spec.video.height);
-        self.state
-            .lock()
-            .map_err(|_| VencError::LockPoisoned)?
-            .input_sizes
-            .push(input_bytes);
+        {
+            let mut state = self.state.lock().map_err(|_| VencError::LockPoisoned)?;
+            if state.live_sessions.get(slot).copied().unwrap_or(false) {
+                return Err(VencError::WorkerFailed(format!(
+                    "fake session {slot} is already live"
+                )));
+            }
+            if state.input_sizes.len() <= slot {
+                state.input_sizes.resize(slot + 1, 0);
+            }
+            if state.live_sessions.len() <= slot {
+                state.live_sessions.resize(slot + 1, false);
+            }
+            state.input_sizes[slot] = input_bytes;
+            state.live_sessions[slot] = true;
+        }
+        if self.block_create_at == Some(call)
+            && let Some(gate) = self.create_gate.as_mut()
+        {
+            let _ = gate.entered.send(slot);
+            let _ = gate.release.recv_timeout(Duration::from_secs(3));
+        }
         Ok(input_bytes)
     }
 
@@ -122,6 +148,9 @@ impl EncodeBackend for FakeBackend {
     ) -> Result<EncodedPayload, VencError> {
         let (intra, panic_encode) = {
             let mut state = self.state.lock().map_err(|_| VencError::LockPoisoned)?;
+            if !state.live_sessions.get(session).copied().unwrap_or(false) {
+                return Err(VencError::UnknownEncoder(EncoderId(session)));
+            }
             state.encodes.push((session, input.phys(), input.len()));
             state.events.push(FakeEvent::Encode(session));
             if state.buffer_full_remaining > 0 {
@@ -175,11 +204,11 @@ impl EncodeBackend for FakeBackend {
     }
 
     fn destroy_session(&mut self, session: usize) -> Result<(), VencError> {
-        self.state
-            .lock()
-            .map_err(|_| VencError::LockPoisoned)?
-            .destroyed
-            .push(session);
+        let mut state = self.state.lock().map_err(|_| VencError::LockPoisoned)?;
+        if let Some(live) = state.live_sessions.get_mut(session) {
+            *live = false;
+        }
+        state.destroyed.push(session);
         Ok(())
     }
 }
@@ -427,6 +456,9 @@ fn test_frame_lease_survives_until_last_encoder_finishes() {
             release: release_rx,
         }),
         reconfigure_gate: None,
+        create_gate: None,
+        block_create_at: None,
+        create_calls: 0,
     };
     let dropped = Arc::new(AtomicUsize::new(0));
     let guard: Arc<dyn Any + Send + Sync> = Arc::new(DropCounter {
@@ -1181,6 +1213,9 @@ fn test_reconfigure_timeout_returns_timeout_and_worker_stays_alive() {
             entered: entered_tx,
             release: release_rx,
         }),
+        create_gate: None,
+        block_create_at: None,
+        create_calls: 0,
     };
     let (mut service, streams) = VencService::start_with_parts(
         Box::new(source),
@@ -1280,6 +1315,9 @@ fn test_filling_output_queue_clears_queued_input_and_counts_drops() {
             release: release_rx,
         }),
         reconfigure_gate: None,
+        create_gate: None,
+        block_create_at: None,
+        create_calls: 0,
     };
     let (mut service, streams) = VencService::start_with_parts(
         Box::new(source),
@@ -1601,6 +1639,64 @@ fn test_add_encoder_appends_stream_and_encodes() {
 }
 
 #[test]
+fn test_add_encoder_timeout_keeps_session_slots_aligned() {
+    let (source_tx, source_rx) = mpsc::channel();
+    let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
+    let source = FakeSource {
+        state: Arc::clone(&source_state),
+        frames: source_rx,
+    };
+    let backend_state = Arc::new(Mutex::new(FakeBackendState::default()));
+    let (entered_tx, _entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let mut backend = FakeBackend::new(Arc::clone(&backend_state));
+    backend.create_gate = Some(EncodeGate {
+        entered: entered_tx,
+        release: release_rx,
+    });
+    backend.block_create_at = Some(2);
+    let (mut service, mut streams) = VencService::start_with_parts(
+        Box::new(source),
+        Box::new(backend),
+        vec![spec(VideoChannel::Main, 16, 8)],
+        TEST_MAIN,
+        TEST_SUB,
+    )
+    .expect("start service");
+    assert!(matches!(
+        service.add_encoder(spec(VideoChannel::Sub, 8, 8)),
+        Err(VencError::Timeout(_))
+    ));
+    release_tx.send(0).expect("release blocked create");
+    let added = service
+        .add_encoder(spec(VideoChannel::Sub, 8, 8))
+        .expect("second add after timeout");
+    assert_eq!(added.id().index(), 1);
+    streams.push(added);
+    source_tx
+        .send(frame(0x1000, 192, 0x2000, 96, 1, 1, None))
+        .expect("send frame");
+    let main_frame = streams[0]
+        .recv_timeout(Duration::from_secs(2))
+        .expect("main stream frame");
+    let added_frame = streams[1]
+        .recv_timeout(Duration::from_secs(2))
+        .expect("added stream frame");
+    assert_eq!(main_frame.sequence(), 1);
+    assert_eq!(added_frame.sequence(), 1);
+    assert!(
+        backend_state
+            .lock()
+            .expect("backend state")
+            .encodes
+            .iter()
+            .any(|(session, _, _)| *session == 1)
+    );
+    service.stop().expect("stop service");
+    drop(source_tx);
+}
+
+#[test]
 fn test_add_encoder_rejects_geometry_mismatch() {
     let (source_tx, source_rx) = mpsc::channel();
     let source_state = Arc::new(Mutex::new(FakeSourceState::default()));
@@ -1763,6 +1859,9 @@ fn test_detach_returns_without_joining_workers() {
             release: release_rx,
         }),
         reconfigure_gate: None,
+        create_gate: None,
+        block_create_at: None,
+        create_calls: 0,
     };
     let (service, streams) = VencService::start_with_parts(
         Box::new(source),

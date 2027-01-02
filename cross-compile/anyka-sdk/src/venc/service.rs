@@ -255,7 +255,10 @@ pub(crate) struct EncodedPayload {
 
 /// Hardware encoder backend owned by the encode worker.
 pub(crate) trait EncodeBackend: Send {
-    fn create_session(&mut self, spec: &EncoderSpec) -> Result<usize, VencError>;
+    /// Create the encoder session at `slot`, growing the session table with
+    /// empty holes as needed. The slot is the stream-table index, so an
+    /// abandoned add cannot shift later sessions.
+    fn create_session(&mut self, slot: usize, spec: &EncoderSpec) -> Result<usize, VencError>;
     fn encode_frame(
         &mut self,
         session: usize,
@@ -281,6 +284,7 @@ enum ControlMessage {
     /// Create one encoder session on the encode worker; the reply carries
     /// the session's input size.
     AddEncoder {
+        slot: usize,
         spec: EncoderSpec,
         reply: mpsc::SyncSender<Result<usize, VencError>>,
     },
@@ -431,8 +435,8 @@ fn process_controls(backend: &mut dyn EncodeBackend, state: &mut ServiceState) {
                 let result = backend.reconfigure(stream, rc);
                 let _ = reply.send(result);
             }
-            ControlMessage::AddEncoder { spec, reply } => {
-                let _ = reply.send(backend.create_session(&spec));
+            ControlMessage::AddEncoder { slot, spec, reply } => {
+                let _ = reply.send(backend.create_session(slot, &spec));
             }
             ControlMessage::RemoveEncoder { stream, reply } => {
                 let _ = reply.send(backend.destroy_session(stream));
@@ -729,12 +733,21 @@ impl HantroBackend {
 }
 
 impl EncodeBackend for HantroBackend {
-    fn create_session(&mut self, spec: &EncoderSpec) -> Result<usize, VencError> {
+    fn create_session(&mut self, slot: usize, spec: &EncoderSpec) -> Result<usize, VencError> {
+        if self.sessions.len() <= slot {
+            self.sessions.resize_with(slot + 1, || None);
+            self.outputs.resize_with(slot + 1, || None);
+        }
+        if self.sessions[slot].is_some() || self.outputs[slot].is_some() {
+            return Err(VencError::WorkerFailed(format!(
+                "encoder slot {slot} is already occupied"
+            )));
+        }
         let session = HantroSession::new(spec.video, spec.rc, &self.pool)?;
         let output = self.pool.alloc(output_buffer_bytes(&spec.video))?;
         let input_bytes = session.input_bytes();
-        self.sessions.push(Some(session));
-        self.outputs.push(Some(output));
+        self.sessions[slot] = Some(session);
+        self.outputs[slot] = Some(output);
         Ok(input_bytes)
     }
 
@@ -933,8 +946,8 @@ impl VencService {
             return Err(VencError::NoEncoders);
         }
         let mut input_sizes = Vec::with_capacity(specs.len());
-        for spec in &specs {
-            input_sizes.push(backend.create_session(spec)?);
+        for (slot, spec) in specs.iter().enumerate() {
+            input_sizes.push(backend.create_session(slot, spec)?);
         }
         let mut streams = Vec::with_capacity(specs.len());
         for (spec, input_bytes) in specs.iter().zip(input_sizes) {
@@ -965,7 +978,11 @@ impl VencService {
                 Ok(handle) => handle,
                 Err(source) => {
                     let _ = shared.begin_shutdown(None);
-                    if capture_owned && let Ok(mut exit) = capture.join() {
+                    // Join the capture worker in both modes: a shared-mode
+                    // spawn failure must not leave a thread holding a Vi clone.
+                    if let Ok(mut exit) = capture.join()
+                        && capture_owned
+                    {
                         let _ = exit.source.stop();
                     }
                     return Err(VencError::Spawn {
@@ -1066,9 +1083,11 @@ impl VencService {
                 return Err(VencError::StreamClosed);
             }
             let index = state.streams.len();
-            state
-                .controls
-                .push_back(ControlMessage::AddEncoder { spec, reply });
+            state.controls.push_back(ControlMessage::AddEncoder {
+                slot: index,
+                spec,
+                reply,
+            });
             index
         };
         self.shared.cv.notify_all();
