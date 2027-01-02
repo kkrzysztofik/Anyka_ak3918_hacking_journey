@@ -77,7 +77,7 @@ impl Font {
     }
 
     fn check_size(size: u16) -> Result<(), OsdError> {
-        if size < MIN_FONT_SIZE || size > MAX_FONT_SIZE || size % 8 != 0 {
+        if !(MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&size) || !size.is_multiple_of(8) {
             return Err(OsdError::InvalidFont);
         }
         Ok(())

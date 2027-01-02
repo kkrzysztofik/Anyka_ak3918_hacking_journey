@@ -61,6 +61,9 @@ pub(crate) fn osd_mem(channel: OsdChannel, phys: u32, size: u32) -> IspUserParam
 
 /// Encodes the channel context attribute:
 /// `[u32 bitmap_paddr][u32 width][u32 height][u16 x][u16 y][u16 alpha][u16 enable]`.
+// The vendor ABI fixes one scalar per payload field; grouping them would
+// only move the unpacking into the caller.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn osd_context(
     channel: OsdChannel,
     addr: u32,

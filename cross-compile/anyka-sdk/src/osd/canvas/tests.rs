@@ -13,7 +13,7 @@ fn synthetic_font() -> Font {
 
 fn pixel_at(bytes: &[u8], width: u32, x: u32, y: u32) -> u8 {
     let byte = bytes[y as usize * (width as usize / 2) + x as usize / 2];
-    if x % 2 == 0 {
+    if x.is_multiple_of(2) {
         byte & 0x0f
     } else {
         (byte & 0xf0) >> 4

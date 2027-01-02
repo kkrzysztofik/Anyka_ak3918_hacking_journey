@@ -45,7 +45,7 @@ pub(crate) fn validate_rect(
     if x < 0 || y < 0 {
         return Err(OsdError::InvalidRect);
     }
-    if width == 0 || width % 2 != 0 || height == 0 || height % 2 != 0 {
+    if width == 0 || !width.is_multiple_of(2) || height == 0 || !height.is_multiple_of(2) {
         return Err(OsdError::InvalidRect);
     }
     if width < glyph_height || height < glyph_height {
@@ -142,6 +142,25 @@ impl Osd {
         Ok(channel_canvas_max(video, channel))
     }
 
+    /// Physical address of the channel's registered OSD DMA buffer, or
+    /// [`OsdError::NotConfigured`] before [`Osd::set_rect`] succeeds. Useful
+    /// for correlating ISP driver logs with this session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OsdError::NotConfigured`] when the channel has no canvas.
+    pub fn dma_phys(&self, channel: OsdChannel) -> Result<u32, OsdError> {
+        let state = match channel {
+            OsdChannel::Main => &self.main,
+            OsdChannel::Sub => &self.sub,
+        };
+        state
+            .canvas
+            .as_ref()
+            .map(|canvas| canvas.dma.phys())
+            .ok_or(OsdError::NotConfigured)
+    }
+
     /// Sets the drawing style. Existing canvas pixels keep their old palette
     /// indices; the next draw or enable uses the new style.
     ///
@@ -191,12 +210,13 @@ impl Osd {
             OsdChannel::Main => &mut self.main,
             OsdChannel::Sub => &mut self.sub,
         };
-        if let Some(canvas) = &state.canvas {
-            if canvas.width == width && canvas.height == height {
-                state.x = x;
-                state.y = y;
-                return Ok(());
-            }
+        if let Some(canvas) = &state.canvas
+            && canvas.width == width
+            && canvas.height == height
+        {
+            state.x = x;
+            state.y = y;
+            return Ok(());
         }
         let bitmap_size = (width as usize * height as usize) / 2;
         let dma_size = width as usize * height as usize;

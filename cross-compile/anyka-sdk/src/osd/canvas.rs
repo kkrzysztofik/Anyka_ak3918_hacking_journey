@@ -27,7 +27,7 @@ impl<'a> Canvas<'a> {
     /// Returns [`OsdError::InvalidRect`] when the dimensions are not positive
     /// even numbers or `bytes` is too small for `width * height / 2` bytes.
     pub(crate) fn new(bytes: &'a mut [u8], width: u32, height: u32) -> Result<Self, OsdError> {
-        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(OsdError::InvalidRect);
         }
         let needed = (width as usize * height as usize) / 2;
@@ -212,7 +212,7 @@ impl<'a> Canvas<'a> {
 
     fn get_pixel(&self, x: u32, y: u32) -> u8 {
         let byte = self.bytes[(y as usize) * (self.width as usize / 2) + (x as usize) / 2];
-        if x % 2 == 0 {
+        if x.is_multiple_of(2) {
             byte & 0x0f
         } else {
             (byte & 0xf0) >> 4
@@ -221,7 +221,7 @@ impl<'a> Canvas<'a> {
 
     fn set_pixel(&mut self, x: u32, y: u32, value: u8) {
         let index = (y as usize) * (self.width as usize / 2) + (x as usize) / 2;
-        if x % 2 == 0 {
+        if x.is_multiple_of(2) {
             self.bytes[index] = (self.bytes[index] & 0xf0) | (value & 0x0f);
         } else {
             self.bytes[index] = (self.bytes[index] & 0x0f) | ((value & 0x0f) << 4);
