@@ -488,4 +488,3 @@ directory (probe logs, daemon start/stop logs, diagnostics JSON).
 - **OSD shutdown order:** `Backend::on_exit` now drops `osd` before stopping
   push workers and detaching VENC, so OSD disable runs while capture is still
   active.
-
